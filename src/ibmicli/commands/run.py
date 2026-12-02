@@ -11,13 +11,16 @@ fall back to the active environment.
 
 from __future__ import annotations
 
+import json
 import os
 import shlex
 import subprocess
 import sys
 from pathlib import Path
+from string import Formatter
 from typing import Any
 
+from .. import config as cfgmod
 from .. import output, project as prj, session as sessions, tasks as tasks_mod
 from ..cl import Runner
 from ..config import Config, ConfigError, Env
@@ -38,14 +41,15 @@ def run(
     app: Any = None,
     given: dict[str, str] | None = None,
     project: prj.Project | None = None,
+    show_params: bool = False,
 ) -> int:
     """Run a named task, optionally on a local source.
 
     Project tasks override global ones. Explicit given values override app
     and folder values; env=NAME also selects setup and current library.
-    Return 0 on success.
+    show_params prints the parameters as JSON, with the values a run would
+    use, and runs nothing (VS Code). Return 0 on success.
     """
-    given = check_given(given or {})
     # Without a source, the current folder identifies the project app.
     # This lets standalone tasks in MYAPP/MYAPP_SRC/QRPGLESRC
     # use the MYAPP environment.
@@ -65,9 +69,15 @@ def run(
     # Flatten task inclusions before discovering requirements:
     # included steps can introduce additional placeholders.
     raw = _flatten(available, task)
+    # Parameters, the task's own and those of the tasks it includes.
+    groups = task_params(available, task)
+    given = check_given(given or {}, groups)
+    chosen = {name: given.pop(name) for name in list(given) if "." in name}
     # An explicit eventf is part of the task like its steps: its placeholders
     # need values. The default one is used only when its values exist.
-    wanted = {holder for step in [*raw, task.eventf] for holder in tasks_mod.used(step)}
+    texts = _param_texts(groups, chosen)
+    holders = _holders(task, raw, groups, texts)
+    wanted = set(holders)
 
     member, ext = "", ""
     found = prj.resolve(cfg, project, start)
@@ -86,18 +96,27 @@ def run(
 
     env = (cfg.named_env(given["env"]) if "env" in given
            else _env(cfg, here_app))
+    # The environment's connection, if it names one, for the whole task.
+    cfg = cfg.for_env(env)
     here = prj.library_at(project, start) if project is not None else ""
     values = _values(cfg, env, source, member, ext, found, here_app, here)
     values.update(given)
-    # An explicit member override also controls the heading
-    # and the EVFEVENT member read after compilation.
+    # The object takes the member's name unless -var objname says otherwise.
+    values.setdefault("objname", values["member"])
+    # An explicit member override also controls the heading.
     member = values["member"]
-    _refuse_missing(task, raw, values, env, project, here_app, start)
-    steps = [(tasks_mod.kind_of(step), tasks_mod.tolerant(step), _expand(task, step, values))
+    if show_params:
+        print(json.dumps(_params_dict(raw, groups, values), ensure_ascii=False))
+        return 0
+    _refuse_missing(task, raw, holders, values, env, project, here_app, start)
+    params = _param_values(texts, values)
+    steps = [(tasks_mod.kind_of(step), tasks_mod.tolerant(step),
+              _expand(task, step, values, params))
              for step in raw]
 
     # The arrow says where objects go: only when a step uses {objlib}.
-    output.info(_heading(name, env, member, values["objlib"] if "objlib" in wanted else ""))
+    output.info(_heading(name, env, member, values["objlib"] if "objlib" in wanted else "",
+                         cfg.selected if len(cfg.conns) > 1 else ""))
 
     _running.add(name)
     try:
@@ -111,16 +130,32 @@ def run(
 
 # Validate and uppercase explicit IBM i object names
 # just like project-derived names.
-OBJECT_NAMES = {"member", "srclib", "srcfile", "objlib", "curlib"}
+OBJECT_NAMES = {"member", "srclib", "srcfile", "objlib", "objname", "curlib"}
 
 
-def check_given(given: dict[str, str]) -> dict[str, str]:
-    """Validate explicit placeholder overrides."""
+def check_given(
+    given: dict[str, str], groups: tasks_mod.Groups | None = None
+) -> dict[str, str]:
+    """Validate explicit values: placeholders, or parameters as group.KEYWORD."""
     checked: dict[str, str] = {}
     for name, value in given.items():
+        if "." in name:
+            group, keyword = tasks_mod.param_ref(name)
+            params = (groups or {}).get(group, {})
+            if keyword not in params:
+                raise InvalidName(
+                    f"-var {name}: no such parameter in this task"
+                    + (f"\n       {group}: {', '.join(params)}" if params else
+                       f"\n       groups: {', '.join(groups or {}) or 'none'}")
+                )
+            if any(char in value for char in '"\r\n'):
+                raise InvalidName(f"-var {name}: double quotes and line breaks are not supported")
+            checked[f"{group}.{keyword}"] = value
+            continue
         if name not in tasks_mod.KNOWN:
             raise InvalidName(
-                f"-var {name}: unknown placeholder ('ibmicli tasks --guide' lists names)"
+                f"-var {name}: unknown placeholder ('ibmicli tasks --guide' lists names;"
+                f" a parameter is GROUP.KEYWORD=VALUE)"
             )
         checked[name] = check_object(value, f"{{{name}}}") if name in OBJECT_NAMES else value
     return checked
@@ -155,6 +190,7 @@ def _env(cfg: Config, app: prj.App | None) -> Env | None:
 def _refuse_missing(
     task: Task,
     raw: list[str],
+    holders: list[str],
     values: dict[str, Any],
     env: Env | None,
     project: prj.Project | None,
@@ -166,17 +202,12 @@ def _refuse_missing(
     Values must come from -proj or -var. env is also required for CL when
     task.env is true, even if no placeholder names it.
     """
-    missing: list[str] = []
-    for step in [*raw, task.eventf]:
-        for holder in tasks_mod.used(step):
-            if not values.get(holder) and holder not in missing:
-                missing.append(holder)
+    missing = [holder for holder in holders if not values.get(holder)]
     cl_steps = any(tasks_mod.kind_of(step) in (CL, JOB) for step in raw)
     if env is None and task.env and cl_steps and "env" not in missing:
         missing.append("env")
     if not missing:
         return
-
     folder = start.resolve() if start.is_dir() else start.resolve().parent
     # List explicit required values first.
     # -proj is a shortcut only for files in declared apps;
@@ -212,20 +243,22 @@ def _refuse_missing(
 def _events(task: Task, values: dict[str, str]) -> tuple[str, str] | None:
     """Library and member of the event file read after a failed compilation.
 
-    The task's 'eventf' when written, otherwise object library and member.
+    The task's 'eventf' when written, otherwise object library and name.
     Not read from the command text: a build program's OBJLIB or a CRT's OBJ
     can mean anything, and the task author knows where it compiles.
     """
     if task.eventf:
         library, _, name = _expand(task, task.eventf, values).partition("/")
         return check_object(library, "eventf library"), check_object(name, "eventf member")
-    objlib, member = values.get("objlib", ""), values.get("member", "")
-    return (objlib, member.upper()) if objlib and member else None
+    objlib, objname = values.get("objlib", ""), values.get("objname", "")
+    return (objlib, objname.upper()) if objlib and objname else None
 
 
-def _heading(name: str, env: Env | None, member: str, objlib: str) -> str:
+def _heading(name: str, env: Env | None, member: str, objlib: str, conn: str = "") -> str:
     """Heading containing available values only."""
     parts = [f"task {name}"]
+    if conn:
+        parts.append(f"conn {conn}")
     if env is not None:
         parts.append(f"env {env.name}")
     if member:
@@ -266,6 +299,115 @@ def _flatten(
     return steps
 
 
+def task_params(
+    available: dict[str, Task], task: Task, chain: tuple[str, ...] = ()
+) -> tasks_mod.Groups:
+    """Parameters of a task and of those it includes; the outer task wins.
+    Cycles are already refused by _flatten."""
+    found: tasks_mod.Groups = {}
+    for step in task.steps:
+        inner = available.get(tasks_mod.body(step)) if tasks_mod.kind_of(step) == TASK else None
+        if inner is None or inner.name in (*chain, task.name):
+            continue
+        found = tasks_mod.merged(found, task_params(available, inner, (*chain, task.name)))
+    return tasks_mod.merged(task.groups, found)
+
+
+def _param_texts(groups: tasks_mod.Groups, chosen: dict[str, str]) -> tasks_mod.Groups:
+    """Groups whose defaults are the values of this run, placeholders included."""
+    return {
+        group: {
+            name: tasks_mod.Param(name, chosen.get(f"{group}.{name}", param.default or ""))
+            for name, param in params.items()
+        }
+        for group, params in groups.items()
+    }
+
+
+def _holders(
+    task: Task, raw: list[str], groups: tasks_mod.Groups, texts: tasks_mod.Groups
+) -> list[str]:
+    """Built-in placeholders used by steps, eventf and parameter values."""
+    found: list[str] = []
+    for step in [*raw, task.eventf]:
+        for holder in tasks_mod.used(step):
+            if holder not in tasks_mod.KNOWN and holder in groups:
+                names = [n for p in texts[holder].values()
+                         for n in tasks_mod.in_value(p.default or "")]
+            else:
+                names = [holder]
+            found += [name for name in names if name not in found]
+    return list(dict.fromkeys(found))
+
+
+def _param_values(texts: tasks_mod.Groups, values: dict[str, str]) -> dict[str, str]:
+    """Group -> its KEYWORD(value) texts; empty ones write nothing."""
+    found: dict[str, str] = {}
+    for group, params in texts.items():
+        shown = []
+        for name, param in params.items():
+            value = tasks_mod.filled(param.default or "", values)
+            if value:
+                shown.append(f"{name}({value})")
+        found[group] = " ".join(shown)
+    return found
+
+
+# Where the objects go: the window lets them change for one run.
+TARGET = ("objlib", "objname")
+
+
+def _params_dict(
+    raw: list[str], groups: tasks_mod.Groups, values: dict[str, str]
+) -> dict[str, Any]:
+    """Parameters of the groups the steps use, in step order, and the steps
+    for the preview, where only those groups and the target are left to fill."""
+    names = list(dict.fromkeys(holder for step in raw for holder in tasks_mod.used(step)))
+    return {
+        # Object library and name, when the steps use them.
+        "target": [{"name": name, "default": values.get(name, "")}
+                   for name in TARGET if name in names],
+        "groups": [
+            {
+                "name": group,
+                "params": [
+                    {
+                        "name": param.name,
+                        "default": tasks_mod.filled(param.default or "", values),
+                        "values": [tasks_mod.filled(v, values) for v in param.values],
+                    }
+                    for param in groups[group].values()
+                ],
+            }
+            for group in names if group in groups
+        ],
+        "steps": [_preview(step, groups, values) for step in raw],
+        # For the placeholders inside parameter values.
+        "values": {name: values[name] for name in tasks_mod.KNOWN if values.get(name)},
+    }
+
+
+def _preview(
+    step: str, groups: tasks_mod.Groups, values: dict[str, str]
+) -> list[dict[str, str]]:
+    """Step as texts, parameter groups and target names, e.g. [{text}, {group}],
+    as it would run."""
+    kind = tasks_mod.kind_of(step)
+    # The same words the run prints before a command.
+    parts = [{"text": {tasks_mod.CLI: "ibmicli ", SH: "sh: "}.get(kind, "")}]
+    for text, holder, _, _ in Formatter().parse(tasks_mod.body(step)):
+        parts.append({"text": text})
+        if holder and holder not in tasks_mod.KNOWN and holder in groups:
+            parts.append({"group": holder})
+        elif holder in TARGET:
+            parts.append({"target": holder})
+        elif holder:
+            value = values.get(holder)
+            shown = shlex.quote(value) if value and kind in QUOTED else value
+            parts.append({"text": shown or f"{{{holder}}}"})
+    return [part for part in parts if part.get("text") or "group" in part or "target" in part]
+
+
 def _execute(
     cfg: Config,
     task: Task,
@@ -283,10 +425,13 @@ def _execute(
     # already owns a shared connection.
     shared = not dry_run and not sessions.is_pinned()
     if shared:
-        sessions.pin(cfg)
+        sessions.pin()
     try:
-        with Runner(cfg, dry_run=dry_run, verbose=verbose, source=source, events=events,
-                    project=project) as runner:
+        # Steps 'ibmicli ...' load the configuration again: they stay on
+        # the task's connection, not on the active one.
+        with cfgmod.forcing(cfg.selected), \
+                Runner(cfg, dry_run=dry_run, verbose=verbose, source=source, events=events,
+                       project=project) as runner:
             # Set up immediately before the first CL, preserving step order.
             # A preceding deploy failure must not run environment setup
             # or touch IBM i unnecessarily.
@@ -430,10 +575,16 @@ def _values(
     }
 
 
-def _expand(task: Task, step: str, values: dict[str, str]) -> str:
-    """Replace only the placeholders used by this step, refusing missing values."""
+def _expand(
+    task: Task, step: str, values: dict[str, str], params: dict[str, str] | None = None
+) -> str:
+    """Replace only the placeholders used by this step, refusing missing values.
+
+    Parameters can be empty: they are not written.
+    """
+    params = params or {}
     for name in tasks_mod.used(step):
-        if values.get(name):
+        if values.get(name) or name in params:
             continue
         raise InvalidName(f"task '{task.name}': {{{name}}} has no value")
 
@@ -444,4 +595,4 @@ def _expand(task: Task, step: str, values: dict[str, str]) -> str:
         # Quote paths and other values containing spaces
         # before inserting them into the command text.
         return body.format(**{key: shlex.quote(value) for key, value in text.items()})
-    return body.format(**text)
+    return body.format(**{**params, **text}).strip()

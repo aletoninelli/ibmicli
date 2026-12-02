@@ -1,8 +1,9 @@
-"""Declarations in free-format RPGLE, including recursively resolved copies.
+"""Declarations in RPGLE sources, including recursively resolved copies.
 
 This supports VS Code completion and Outline. It reads declarations, nested
 structures and their documentation comments, rather than compiling RPG.
-Fixed-format declarations are not parsed.
+Fixed-format definition specifications are parsed in copies only: in the
+open source the RPGLE language extension already provides them.
 """
 
 from __future__ import annotations
@@ -120,8 +121,15 @@ def statements(text: str) -> list[Statement]:
     doc: list[str] = []
     buffer = ""
     start = 0
+    free = _is_free(text)
 
     for number, line in enumerate(text.splitlines(), start=1):
+        # Fixed-format lines and * comments have no semicolon: left in place
+        # they would swallow the free-format statement that follows.
+        if not free and (SPEC.match(line) or NOT_CODE.match(line)):
+            if not buffer:
+                doc = []
+            continue
         # **free has no semicolon; skip it so it does not become part
         # of the first declaration.
         if number == 1 and line.lstrip("\ufeff")[:6].lower() == "**free":
@@ -202,12 +210,19 @@ def _squeeze(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def declarations(text: str, source: str = "") -> list[Symbol]:
+def declarations(text: str, source: str = "", fixed: bool = False) -> list[Symbol]:
     """Local declarations, without following copies.
 
     dcl-pr contents are parameters included in its signature. dcl-ds
-    contents are named subfields available for completion.
+    contents are named subfields available for completion. fixed also
+    reads definition specifications, unless the source is **free.
     """
+    if fixed and not _is_free(text):
+        return sorted(
+            _fixed_declarations(text, source) + declarations(text, source),
+            key=lambda symbol: symbol.line,
+        )
+
     symbols: list[Symbol] = []
     block: Symbol | None = None  # Open declaration block (dcl-pr / dcl-ds / dcl-proc).
     lines: list[str] = []  # Signature lines of the open block.
@@ -368,6 +383,191 @@ def declarations(text: str, source: str = "") -> list[Symbol]:
     return symbols
 
 
+# --- fixed-format definition specifications ---------------------------------
+
+# Specification letter in column 6, then a blank, name or external/type column.
+# Column 7 * is a comment, / a directive and + an SQL continuation.
+SPEC = re.compile(r"^.{5}[HFDIOCPhfdiocp](?![*/+])")
+NOT_CODE = re.compile(r"^.{5}[ HFDIOCPhfdiocp]\*")
+FIXED_NAME = re.compile(r"^[A-Za-z$#@_\u00a3][\w$#@\u00a3]*$")
+# A name ending in ... continues on the next line and can reach column 80.
+LONG_NAME = re.compile(r"^(?P<name>[A-Za-z$#@_\u00a3][\w$#@\u00a3]*)\.\.\.$")
+FIXED_KIND = {"pr": "prototype", "ds": "struct", "s": "variable", "c": "constant"}
+# Types that take no length, by column 40 letter.
+FIXED_PLAIN = {"d": "date", "t": "time", "z": "timestamp", "n": "ind", "*": "pointer", "o": "object"}
+# Integer digits by length in bytes, when from/to positions are used.
+FIXED_DIGITS = {1: 3, 2: 5, 4: 10, 8: 20}
+FIXED_LIKE = re.compile(r"\b(?:likeds|likerec|like|extname)\s*\([^)]*\)", re.IGNORECASE)
+FIXED_VARYING = re.compile(r"\bvarying\b", re.IGNORECASE)
+
+
+def _is_free(text: str) -> bool:
+    """Whether columns are insignificant (**free on the first line)."""
+    return text.lstrip("\ufeff")[:6].lower() == "**free"
+
+
+def _fixed_declarations(text: str, source: str) -> list[Symbol]:
+    """Symbols from definition specifications (D in column 6)."""
+    symbols: list[Symbol] = []
+    doc: list[str] = []
+    block: Symbol | None = None  # Open structure or prototype.
+    unnamed = False  # Open structure without a name: its subfields are global.
+    last: Symbol | dict[str, str] | None = None  # Receives continued keywords.
+    last_spec = ("", "", "", "", "")  # Columns of the last definition.
+    last_keywords = ""
+    name, pending = "", []  # Name continued with ... and its source lines.
+    start = 0
+
+    for number, raw in enumerate(text.splitlines(), start=1):
+        line = raw[:80].rstrip()
+        comment = line[7:].strip() if NOT_CODE.match(line) else None
+        if comment is None and line.lstrip().startswith("//"):
+            comment = line.lstrip()[2:].strip()
+        if comment is not None:
+            # Rulers such as *------ are not documentation.
+            if any(char.isalnum() for char in comment):
+                doc.append(comment)
+            continue
+        if not SPEC.match(line):
+            if line.strip():
+                if not line.lstrip().startswith("/"):
+                    block, unnamed, last = None, False, None
+                    name, pending = "", []
+            doc = []
+            continue
+        if line[5].lower() != "d":
+            block, unnamed, last = None, False, None
+            name, pending, doc = "", [], []
+            continue
+
+        trailing = raw[80:100].strip()
+        long_name = LONG_NAME.match(line[6:].strip())
+        if long_name:
+            start = start if name else number
+            name += long_name.group("name")
+            pending.append(line)
+            continue
+
+        line_name = line[6:21].strip()
+        kind = line[23:25].strip().lower()
+        spec = (line[21:22].strip(), line[25:32].strip(), line[32:39].strip(),
+                line[39:40].strip().lower(), line[40:42].strip())
+        keywords = line[43:].strip()
+
+        if not line_name and not name and not kind and not any(spec):
+            # Only keywords: they continue the previous definition.
+            if last is not None and keywords:
+                last_keywords += f" {keywords}"
+                if isinstance(last, Symbol):
+                    last.signature += f"\n{line}"
+                    last.detail = _fixed_type(last_spec, last_keywords, last.kind)
+                    if last.kind in ("struct", "subfield"):
+                        last.like = _like(last_keywords)
+                else:
+                    last["type"] = _fixed_type(last_spec, last_keywords, "parameter")
+                if block is not None and last is not block:
+                    block.signature += f"\n{line}"
+            continue
+
+        name += line_name
+        begin = start if pending else number
+        lines = "\n".join([*pending, line])
+        comments = "\n".join([*doc, trailing] if trailing else doc)
+        declared, name, pending, doc, start = name, "", [], [], 0
+        valid = bool(FIXED_NAME.match(declared))
+        last_spec, last_keywords = spec, keywords
+
+        if kind:
+            block, unnamed, last = None, False, None
+            if kind not in FIXED_KIND:
+                continue  # A procedure interface: its parameters are not symbols.
+            if not valid:
+                unnamed = kind == "ds"
+                continue
+            symbol = Symbol(
+                name=declared,
+                kind=FIXED_KIND[kind],
+                detail=_fixed_type(spec, keywords, FIXED_KIND[kind]),
+                signature=lines,
+                doc=comments,
+                like=_like(keywords) if kind == "ds" else "",
+                file=source,
+                line=begin,
+            )
+            symbols.append(symbol)
+            last = symbol
+            if kind in ("pr", "ds"):
+                block = symbol
+            continue
+
+        last = None
+        if block is not None and block.kind == "prototype":
+            # Prototype parameter names are optional.
+            block.signature += f"\n{lines}"
+            block.end_line = number
+            last = {
+                "name": declared if valid else "*n",
+                "type": _fixed_type(spec, keywords, "parameter"),
+                "doc": trailing,
+            }
+            block.params.append(last)
+        elif block is not None or unnamed:
+            if block is not None:
+                block.signature += f"\n{lines}"
+                block.end_line = number
+            if not valid:
+                continue
+            last = Symbol(
+                name=declared,
+                kind="subfield",
+                detail=_fixed_type(spec, keywords, "subfield"),
+                signature=lines,
+                doc=comments,
+                parent=block.name if block is not None else "",
+                like=_like(keywords),
+                file=source,
+                line=begin,
+            )
+            symbols.append(last)
+    return symbols
+
+
+def _fixed_type(spec: tuple[str, str, str, str, str], keywords: str, kind: str) -> str:
+    """Type in free-format notation, from the columns and the keywords.
+
+    spec: external (22), from (26-32), to/length (33-39), type (40), decimals (41-42).
+    """
+    if kind == "constant":
+        return _squeeze(keywords)[:60]
+    like = FIXED_LIKE.search(keywords)
+    if like:
+        return _squeeze(like.group(0))
+    external, begin, end, letter, decimals = spec
+    if letter in FIXED_PLAIN:
+        return FIXED_PLAIN[letter]
+    if external or not end.isdigit():
+        return ""
+    length = int(end)
+    if begin.isdigit():
+        length -= int(begin) - 1
+    if not letter:
+        # Without a type, decimals make it numeric: zoned in a structure, packed elsewhere.
+        letter = "a" if not decimals else "s" if kind in ("subfield", "struct") else "p"
+        if letter == "p":
+            begin = ""
+    if letter == "p" and begin.isdigit():
+        length = length * 2 - 1
+    elif letter in ("i", "u", "b") and begin.isdigit():
+        length = FIXED_DIGITS.get(length, length) - (letter == "b")
+    varying = "var" if FIXED_VARYING.search(keywords) else ""
+    if letter in ("p", "s", "b"):
+        free = {"p": "packed", "s": "zoned", "b": "bindec"}[letter]
+        return f"{free}({length}:{decimals})" if decimals.strip("0") else f"{free}({length})"
+    free = {"a": f"{varying}char", "g": f"{varying}graph", "c": f"{varying}ucs2",
+            "i": "int", "u": "uns", "f": "float"}.get(letter)
+    return f"{free}({length})" if free else ""
+
+
 def _path(symbol: Symbol) -> str:
     """Parent path used by a symbol's subfields."""
     return f"{symbol.parent}.{symbol.name}" if symbol.parent else symbol.name
@@ -430,7 +630,7 @@ def _walk(
     problems: list[dict[str, object]] = []
     for current, content, depth in _sources(cfg, project, path, problems, text, follow):
         if depth or not only_copies:
-            symbols.extend(declarations(content, source=str(current)))
+            symbols.extend(declarations(content, source=str(current), fixed=depth > 0))
     return symbols, problems
 
 

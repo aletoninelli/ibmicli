@@ -11,6 +11,7 @@ from typer.core import TyperGroup
 from . import __version__, config as cfgmod, output, project as prj, shell
 from .commands import buildchanged as buildchanged_cmd
 from .commands import config as config_cmd
+from .commands import conn as conn_cmd
 from .commands import copy as copy_cmd
 from .commands import db as db_cmd
 from .commands import debug as debug_cmd
@@ -20,6 +21,7 @@ from .commands import deploy as deploy_cmd
 from .commands import env as env_cmd
 from .commands import list as list_cmd
 from .commands import pull as pull_cmd
+from .commands import rm as rm_cmd
 from .commands import run as run_cmd
 from .commands import setconn as setconn_cmd
 from .commands import setproject as setproject_cmd
@@ -285,9 +287,10 @@ def _version(value: bool) -> None:
         # Version information remains available with missing or broken
         # configuration; report the problem without aborting.
         try:
-            print(f"host: {cfgmod.load().host}")
+            cfg = cfgmod.load()
+            print(f"connection: {cfg.selected} ({cfg.host})")
         except ConfigError as exc:
-            print(f"host: unavailable ({str(exc).splitlines()[0]})")
+            print(f"connection: unavailable ({str(exc).splitlines()[0]})")
         raise typer.Exit()
 
 
@@ -298,7 +301,19 @@ def _main(
         Optional[bool],
         typer.Option("--version", callback=_version, is_eager=True, help="Show the version."),
     ] = None,
+    conn: Annotated[
+        Optional[str],
+        typer.Option("-conn", "--conn", metavar="NAME", show_default=False,
+                     help="Connection for this command only, instead of the active one "
+                          "or the environment's. Goes before the command: ibmicli -conn NAME deploy ..."),
+    ] = None,
 ) -> None:
+    if conn:
+        # Undone when the command ends: in the shell and in task steps the
+        # next command starts again from the active connection.
+        forcing = cfgmod.forcing(conn.strip())
+        forcing.__enter__()
+        ctx.call_on_close(lambda: forcing.__exit__(None, None, None))
     # No subcommand starts the shell.
     if ctx.invoked_subcommand is None:
         raise typer.Exit(shell.run(app))
@@ -329,6 +344,11 @@ def deploy(
         typer.Option("-t", "--srctype", metavar="TYPE", show_default=False,
                      help="Override the SRCTYPE derived from the extension."),
     ] = None,
+    text: Annotated[
+        Optional[str],
+        typer.Option("-text", "--text", metavar="TEXT", show_default=False,
+                     help="Member text, instead of the %TEXT in the source; '' blanks it. One file only."),
+    ] = None,
     proj: ProjOpt = None,
 ) -> None:
     """Upload local files to IBM i source members.
@@ -337,6 +357,8 @@ def deploy(
 
     Choose one of -src, -srcs or -all. The member name is the uppercase file
     stem; SRCTYPE comes from its extension unless overridden with -t.
+    The member text comes from a "%TEXT description" comment in the first
+    lines of the source, or from -text; without either it is not changed.
     With -proj FILE, a file in a declared app supplies -lib and -file from
     its LIBRARY/SOURCEFILE folders. Use -n to inspect the transfer first.
     """
@@ -351,9 +373,58 @@ def deploy(
             raise typer.Exit(2)
     else:
         targets = [Path(name) for name in selected]
+    if text is not None and len(targets) != 1:
+        output.error("-text is for one file: use %TEXT in each source to deploy several")
+        raise typer.Exit(2)
     lib, srcf = _deploy_names(cfg, project, library, srcfile, targets)
-    failures = deploy_cmd.run(cfg, lib, srcf, targets, dry_run=dry_run, srctype=srctype)
+    cfg = prj.config_for(cfg, project, targets)
+    failures = deploy_cmd.run(cfg, lib, srcf, targets, dry_run=dry_run, srctype=srctype,
+                              text=text)
     raise typer.Exit(1 if failures else 0)
+
+
+@app.command("rm")
+def remove_member(
+    library: LibOpt = None,
+    srcfile: FileOpt = None,
+    source: Annotated[
+        Optional[str],
+        typer.Option("-src", "--src", metavar="FILE", show_default=False,
+                     help="One local file, e.g. QRPGLESRC/HELLO.sqlrpgle."),
+    ] = None,
+    sources: Annotated[
+        Optional[str],
+        typer.Option("-srcs", "--srcs", metavar="LIST", show_default=False,
+                     help="Comma-separated local files."),
+    ] = None,
+    dry_run: Annotated[
+        bool, typer.Option("-n", "--dry-run", help="Show what would be deleted without connecting."),
+    ] = False,
+    force: Annotated[
+        bool, typer.Option("-f", "--force", help="Delete without confirmation (required without a terminal)."),
+    ] = False,
+    proj: ProjOpt = None,
+) -> None:
+    """Delete source members on IBM i and their local files.
+
+    Example: ibmicli rm -src QRPGLESRC/HELLO.sqlrpgle -proj ibmiproj.toml -n
+
+    Library, source file and member are found as in deploy: -lib/-file,
+    or -proj FILE for a file of a declared app. The member is deleted
+    first: if IBM i refuses, the local file is kept. A member not on IBM i
+    only deletes the local file; a missing local file only the member.
+    Asks for confirmation unless -f. There is no -all.
+    """
+    cfg = _config()
+    project = prj.load(proj)
+    if not source and not sources:
+        output.error("select what to delete: -src FILE (one) or -srcs FILE1,FILE2 (list)")
+        raise typer.Exit(2)
+    selected = _selection(source, sources, False, ("-src", "-srcs"))
+    targets = [Path(name) for name in selected]
+    lib, srcf = _deploy_names(cfg, project, library, srcfile, targets)
+    cfg = prj.config_for(cfg, project, targets)
+    raise typer.Exit(rm_cmd.run(cfg, lib, srcf, targets, dry_run=dry_run, force=force))
 
 
 def _folder_files() -> list[Path]:
@@ -438,6 +509,7 @@ def pull(
             dest = _pull_dest(project, lib, srcf)
         else:
             dest = here
+    cfg = prj.config_for(cfg, project, [dest])
     failures = pull_cmd.run(cfg, lib, srcf, selected, dest, dry_run=dry_run, force=force)
     raise typer.Exit(1 if failures else 0)
 
@@ -661,14 +733,14 @@ def show_symbols(
     ] = False,
     proj: ProjOpt = None,
 ) -> None:
-    """List free-format RPG declarations, following /copy directives recursively.
+    """List RPG declarations, following /copy directives recursively.
 
     Example: ibmicli symbols MYAPP/MYAPP_SRC/QRPGLESRC/HELLO.sqlrpgle -proj ibmiproj.toml
 
     Supports completion and Outline in VS Code. Unreadable copies are
     reported with their reasons. Download missing members with copy -all
     -pull. Without -proj, copies cannot be resolved. Use -local for this
-    source only. Fixed-format specifications are not parsed.
+    source only. Fixed-format definitions are read in copies only.
     """
     raise typer.Exit(
         symbols_cmd.run(
@@ -706,7 +778,8 @@ def debug_program(
     Set debug_host to the system hostname covered by its TLS certificate,
     not its IP address. Set debug_batch to a submission command using task
     placeholders (tasks --guide); it is not needed with -sep.
-    Both settings belong before any TOML table in global configuration.
+    Both belong to the connection ('ibmicli set-conn NAME'): that of the
+    app environment if it names one, otherwise the active one.
     Compile the program with DBGVIEW(*SOURCE) or *ALL.
     """
     raise typer.Exit(debug_cmd.run(_config(), source, sep=sep, as_json=as_json,
@@ -869,6 +942,12 @@ def _given(var: list[str] | None, pairs: list[str] | None) -> dict[str, str]:
         )
     given: dict[str, str] = {}
     for text in [*(var or []), *pairs]:
+        # A parameter is the whole text: its value can contain spaces, or be
+        # empty to leave the parameter out.
+        name, sep, value = text.partition("=")
+        if sep and "." in name and not name.strip().count(" "):
+            given[name.strip().lower()] = value.strip()
+            continue
         for pair in text.split():
             key, sep, value = pair.partition("=")
             if not sep or not key.strip() or not value.strip():
@@ -900,6 +979,10 @@ def run_task(
     ] = False,
     var: VarOpt = None,
     pairs: VarArgs = None,
+    show_params: Annotated[
+        bool, typer.Option("--params", help="Return only the task's CL parameters as JSON "
+                                            "without executing (VS Code)."),
+    ] = False,
     proj: ProjOpt = None,
 ) -> None:
     """Run configured task steps in order, stopping at the first failure.
@@ -909,6 +992,8 @@ def run_task(
     Tasks run only through run NAME. -src is required only for placeholders
     that use a local source. Values come from -proj or -var NAME=VALUE;
     explicit -var values win. env=NAME also selects the environment.
+    A CL parameter of the task is GROUP.KEYWORD=VALUE, e.g.
+    -var "crtpgm.OPTION=*DUPPROC *DUPVAR"; an empty value leaves it out.
     No project means no path or active-environment fallback.
     Project tasks override global tasks of the same name.
 
@@ -918,7 +1003,7 @@ def run_task(
     raise typer.Exit(
         run_cmd.run(_config(), name, _source(source, old_member), dry_run=dry_run,
                     verbose=verbose, app=app, given=_given(var, pairs),
-                    project=prj.load(proj))
+                    project=prj.load(proj), show_params=show_params)
     )
 
 
@@ -1035,6 +1120,8 @@ def env(
     env refresh rereads the list after setup changes; -all refreshes all.
     env use NAME selects the environment used by db and the shell.
     Tasks and debug use the project app environment or explicit run -var.
+    With several connections, env set also asks the environment's own
+    connection: commands using that environment talk to that system.
     """
     if name_only:
         # Quiet mode for prompts: print only the active name.
@@ -1064,15 +1151,85 @@ def env(
 
 @app.command("set-conn")
 def set_conn(
+    name: Annotated[
+        Optional[str],
+        typer.Argument(metavar="[NAME]", show_default=False,
+                       help="Connection name, e.g. dev or prod; asked when omitted."),
+    ] = None,
     force: Annotated[
-        bool, typer.Option("-f", "--force", help="Replace connection settings without confirmation.")
+        bool, typer.Option("-f", "--force", help="Replace an existing connection without confirmation.")
     ] = False,
     test: Annotated[
         bool, typer.Option("--test/--no-test", help="Test the connection before saving.")
     ] = True,
 ) -> None:
-    """Prompt for connection settings and save them in global configuration."""
-    raise typer.Exit(setconn_cmd.run(force=force, test=test))
+    """Create or edit a connection (an IBM i system) in global configuration.
+
+    Example: ibmicli set-conn prod
+
+    Other connections, environments and tasks are kept. The first connection
+    becomes active; switch with 'ibmicli conn use NAME'.
+    """
+    raise typer.Exit(setconn_cmd.run(name, force=force, test=test))
+
+
+@app.command("conn")
+def conn(
+    action: Annotated[
+        Optional[str],
+        typer.Argument(metavar="[ls|use|rm|rename]", show_default=False,
+                       help="Action; defaults to showing the active connection."),
+    ] = None,
+    name: Annotated[
+        Optional[str],
+        typer.Argument(metavar="[NAME]", show_default=False, help="Connection name."),
+    ] = None,
+    new_name: Annotated[
+        Optional[str],
+        typer.Argument(metavar="[NEW]", show_default=False, help="With rename: the new name."),
+    ] = None,
+    as_json: Annotated[
+        bool, typer.Option("--json", help="All connections as JSON, without passwords."),
+    ] = False,
+    force: Annotated[
+        bool, typer.Option("-f", "--force", help="With rm: remove without confirmation."),
+    ] = False,
+    name_only: Annotated[
+        bool, typer.Option("-q", "--name", help="Print only the active connection name."),
+    ] = False,
+) -> None:
+    """List and select connections (IBM i systems).
+
+    Example: ibmicli conn use prod
+
+    conn use NAME selects the active connection, used by every command.
+    An environment with 'conn = "NAME"' (ibmicli env set) uses its own;
+    -conn NAME before a command wins over both. Create and edit
+    connections with 'ibmicli set-conn NAME'.
+    """
+    if name_only:
+        try:
+            current = cfgmod.load().active_conn
+        except ConfigError:
+            current = ""
+        if not current:
+            raise typer.Exit(1)
+        print(current)
+        raise typer.Exit()
+
+    what = (action or "").lower()
+    if what == "":
+        raise typer.Exit(conn_cmd.show_active(_config(), as_json=as_json))
+    if what == "ls":
+        raise typer.Exit(conn_cmd.list_conns(_config(), as_json=as_json))
+    if what == "use":
+        raise typer.Exit(conn_cmd.use(_config(), name, as_json=as_json))
+    if what == "rm":
+        raise typer.Exit(conn_cmd.remove(_config(), name, force=force))
+    if what == "rename":
+        raise typer.Exit(conn_cmd.rename(_config(), name, new_name))
+    output.error(f"conn: '{action}' is not an action (ls, use, rm, rename)")
+    raise typer.Exit(2)
 
 
 @app.command("set-project")

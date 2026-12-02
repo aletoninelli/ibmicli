@@ -353,6 +353,22 @@ def env_of(cfg: Config, app: App | None) -> Env | None:
     return cfg.envs.get(app.env) if app is not None and app.env else None
 
 
+def config_for(cfg: Config, project: Project | None, paths: list[Path]) -> Config:
+    """Configuration on the connection of these local files.
+
+    A file of an app uses the connection of the app's environment when the
+    environment names one; otherwise, and outside the apps, the active one.
+    Files on different connections are a ConfigError (Config.for_envs).
+    """
+    if project is None or not paths:
+        return cfg
+    envs: list[Env | None] = []
+    for path in paths:
+        app = project.app_of(path)
+        envs.append(cfg.named_env(app.env) if app is not None and app.env else None)
+    return cfg.for_envs(envs)
+
+
 def object_library(app: App | None, env: Env | None) -> str:
     """App object library, falling back to the environment current library.
 
@@ -480,4 +496,7 @@ def tasks_for(cfg: Config, project: Project | None) -> tuple[dict[str, Task], di
         for name, task in project.tasks.items():
             found[name] = task
             where[name] = project.path
+    # The [params] catalog of config.toml completes the tasks of both files.
+    found = {name: tasks_mod.with_catalog(task, cfg.params, cfg.params_errors)
+             for name, task in found.items()}
     return found, where

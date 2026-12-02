@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .. import config as cfgmod
 from .. import output, project as prj, rpgsymbols, session as sessions
 from ..config import Config, ConfigError
 from ..copybook import CopyError
@@ -66,6 +67,10 @@ def run(
     for name in sorted({item.task for item in items if item.task}):
         cfg.require_task(name, available)
 
+    # One system for the whole plan: apps on different connections stop here,
+    # before the plan is shown and anything is uploaded.
+    cfg = prj.config_for(cfg, project, [item.path for item in items])
+
     if as_json:
         print(json.dumps(_as_dict(items, skipped, ignored), ensure_ascii=False))
         return 0
@@ -77,14 +82,15 @@ def run(
     failures = len(skipped)
     shared = not dry_run and not sessions.is_pinned()
     if shared:
-        sessions.pin(cfg)
+        sessions.pin()
     try:
-        sent = _deploy(cfg, items, dry_run)
-        failures += len(items) - len(sent)
-        for kind in (SRV, PGM):
-            for item in sent:
-                if item.kind == kind and not _build(cfg, project, item, dry_run, verbose, app):
-                    failures += 1
+        with cfgmod.forcing(cfg.selected):
+            sent = _deploy(cfg, items, dry_run)
+            failures += len(items) - len(sent)
+            for kind in (SRV, PGM):
+                for item in sent:
+                    if item.kind == kind and not _build(cfg, project, item, dry_run, verbose, app):
+                        failures += 1
     finally:
         if shared:
             sessions.unpin()

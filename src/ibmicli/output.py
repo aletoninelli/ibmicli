@@ -50,6 +50,11 @@ def info(text: str) -> None:
     print(text)
 
 
+def connection(text: str) -> None:
+    """Which IBM i system a command talks to, on stderr: --json keeps stdout."""
+    print(f"connection {text}", file=sys.stderr)
+
+
 def command(text: str) -> None:
     """CL command being sent to IBM i."""
     print(f"> {text}")

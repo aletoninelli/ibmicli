@@ -25,6 +25,7 @@ def run(
 ) -> int:
     """Return 0 for a completed list, 1 for failure."""
     lib, srcf = _where(cfg, project, library, srcfile)  # ConfigError is handled by cli.Commands.
+    cfg = prj.config_for(cfg, project, [Path.cwd()])
     session = sessions.acquire(cfg)
     try:
         if srcf == ALL:

@@ -252,7 +252,7 @@ def checks(cfg: Config) -> list[Check]:
                 f"connection to {cfg.host}",
                 False,
                 str(exc),
-                _indent("check host, user and password with: ibmicli set-conn"),
+                _indent(f"check host, user and password with: ibmicli set-conn {cfg.selected}"),
             )
         ]
     except Exception as exc:  # pyodbc.Error from the probe query.

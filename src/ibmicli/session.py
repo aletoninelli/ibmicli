@@ -75,6 +75,9 @@ class Session:
 
     def _connect(self) -> ftplib.FTP:
         ftp = ftplib.FTP(timeout=120, encoding=self.cfg.remote_charset)
+        if len(self.cfg.conns) > 1:
+            # With several systems, say which one before touching it.
+            output.connection(self.cfg.conn_label)
         try:
             ftp.connect(self.cfg.host)
             ftp.login(self.cfg.user, self.cfg.password)
@@ -110,6 +113,14 @@ class Session:
             raise SessionError(str(exc)) from exc
         # Member records have fixed length; remove padding blanks.
         return [line.rstrip() for line in lines]
+
+    def delete(self, library: str, srcfile: str, member: str) -> None:
+        """Remove a member: DELE on its NAMEFMT 1 path, the same as RMVM."""
+        remote = self.member_path(library, srcfile, member)
+        try:
+            self.ftp.delete(remote)
+        except ftplib.all_errors as exc:
+            raise SessionError(str(exc)) from exc
 
     def members(self, library: str, srcfile: str) -> list[str]:
         remote = f"/QSYS.LIB/{library}.LIB/{srcfile}.FILE"
@@ -218,42 +229,53 @@ class Session:
 
 # --- Shared session --------------------------------------------------------
 # Individual invocations own their connections. The shell and task runner
-# pin a session to reuse one FTP job across commands, avoiding repeated
-# logins and preserving setup state. acquire returns the pinned session;
-# release leaves it open until the owner calls unpin.
+# pin sessions to reuse one FTP job across commands, avoiding repeated
+# logins and preserving setup state. There is one shared session per
+# connection: in the shell, an environment with its own 'conn' must not
+# reuse the job of another system. acquire returns the shared session of
+# that connection; release leaves it open until the owner calls unpin.
 
-_pinned: Session | None = None
+_pinned: dict[tuple, Session] | None = None
 
 
-def pin(cfg: Config) -> Session:
-    """Pin a lazy shared session for subsequent commands."""
+def _key(cfg: Config) -> tuple:
+    return (cfg.host, cfg.user, cfg.password, cfg.ccsid)
+
+
+def pin() -> None:
+    """Share lazy sessions, one per connection, for subsequent commands."""
     global _pinned
     if _pinned is None:
-        _pinned = Session(cfg, keep_open=True)
-    return _pinned
+        _pinned = {}
 
 
 def unpin() -> None:
-    """Close the shared session and restore per-command connections."""
+    """Close the shared sessions and restore per-command connections."""
     global _pinned
     if _pinned is not None:
-        _pinned.close()
+        for session in _pinned.values():
+            session.close()
         _pinned = None
 
 
 def is_pinned() -> bool:
-    """Whether a shell or task has pinned a shared session."""
+    """Whether a shell or task has pinned shared sessions."""
     return _pinned is not None
 
 
 def acquire(cfg: Config) -> Session:
-    """Acquire the shared session, or create a command-owned session."""
-    return _pinned if _pinned is not None else Session(cfg)
+    """Acquire the shared session of this connection, or a command-owned one."""
+    if _pinned is None:
+        return Session(cfg)
+    key = _key(cfg)
+    if key not in _pinned:
+        _pinned[key] = Session(cfg, keep_open=True)
+    return _pinned[key]
 
 
 def release(session: Session) -> None:
     """Close a session only when the command owns it."""
-    if session is not _pinned:
+    if _pinned is None or session not in _pinned.values():
         session.close()
 
 

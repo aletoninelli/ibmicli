@@ -11,6 +11,7 @@
 
 const vscode = require('vscode');
 const cp = require('child_process');
+const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -382,7 +383,9 @@ function taskItems(found, last, document) {
       ? 'WARNING: ' + task.problems.join(' - ')
       : undefined,
     key: task.name,
-    task: task
+    task: task,
+    /* With several systems each task also runs once on another connection. */
+    buttons: connCount > 1 ? [CONN_BUTTON] : undefined
   }));
   /* Debug commands appear at the end; prefixed state keys keep them distinct from task names. */
   const debug = DEBUG_ITEMS.map((item) => Object.assign({ key: 'debug:' + item.command }, item));
@@ -446,6 +449,16 @@ const DEBUG_ITEMS = [
 /* F6 actions for the project rather than the open file. */
 const PROJECT_ITEMS = [
   {
+    label: 'switch connection',
+    description: 'active IBM i system, for VS Code and the terminal',
+    command: 'ibmicli.switchConn'
+  },
+  {
+    label: 'run a task on another connection...',
+    description: 'only this time, even if the environment names its own',
+    command: 'ibmicli.runTaskConn'
+  },
+  {
     label: 'clear problems',
     description: 'remove the last build diagnostics from Problems and the editor',
     command: 'ibmicli.clearProblems'
@@ -457,13 +470,312 @@ const PROJECT_ITEMS = [
   }
 ];
 
-/* Run tasks in a visible terminal so long compiler output remains readable while the task runs. */
-function runInTerminal(name, document) {
+/* Run tasks in a visible terminal so long compiler output remains readable
+ * while the task runs. values are the parameters changed in the window; conn,
+ * when given, is the connection for this run only ('-conn' goes before the
+ * command and wins over the environment's own). */
+function runInTerminal(name, document, values, conn) {
+  const pairs = Object.entries(values || {});
+  const shown = pairs.map(([key, value]) => ` ${key}=${value}`).join('');
+  const extra = pairs.length
+    ? ' -var ' + pairs.map(([key, value]) => quoted(`${key}=${value}`)).join(' ')
+    : '';
+  const forced = conn ? `-conn ${quoted(conn)} ` : '';
   runAsTask(
-    `${name} ${path.basename(document.uri.fsPath)}`,
-    `run ${name} -src ${quoted(document.uri.fsPath)}${projectLine(document)}`,
+    `${name} ${path.basename(document.uri.fsPath)}${shown}${conn ? ' @' + conn : ''}`,
+    `${forced}run ${name} -src ${quoted(document.uri.fsPath)}${projectLine(document)}${extra}`,
     document
   );
+}
+
+/* After the task is picked: its parameters, save, run. A cancelled window
+ * leaves the file as it is. */
+async function launchTask(task, document, conn) {
+  const values = await askParams(task, document);
+  if (values === null) return;
+  /* Save before running tasks so deploy cannot silently upload an older on-disk version. */
+  if (
+    document.isDirty &&
+    vscode.workspace.getConfiguration('ibmicli').get('saveBeforeRun')
+  ) {
+    await document.save();
+  }
+  runInTerminal(task.name, document, values, conn);
+}
+
+/* The open F6 list, while it is shown: the connection shortcut (ctrl+F6,
+ * context key ibmicli.taskPick) then works on its highlighted task, like the
+ * row button. */
+let taskPick = null;
+
+/* A quick pick that also reports item buttons: { item, button }, item
+ * undefined when cancelled. */
+function pickItem(items, options) {
+  return new Promise((resolve) => {
+    const pick = vscode.window.createQuickPick();
+    pick.items = items;
+    pick.placeholder = options.placeHolder;
+    pick.matchOnDescription = !!options.matchOnDescription;
+    let result = { item: undefined, button: false };
+    const choose = (item, button) => {
+      result = { item: item, button: button };
+      pick.hide();
+    };
+    pick.onDidAccept(() => choose(pick.selectedItems[0], false));
+    pick.onDidTriggerItemButton((event) => choose(event.item, true));
+    pick.onDidHide(() => {
+      if (taskPick && taskPick.pick === pick) {
+        taskPick = null;
+        vscode.commands.executeCommand('setContext', 'ibmicli.taskPick', false);
+      }
+      pick.dispose();
+      resolve(result);
+    });
+    taskPick = { pick: pick, choose: choose };
+    vscode.commands.executeCommand('setContext', 'ibmicli.taskPick', true);
+    pick.show();
+  });
+}
+
+/* Shortcut of a command in this extension's manifest (as built by the CLI
+ * from tasks_key), shown in the F6 list; '' when it has none. */
+function shortcutOf(command) {
+  const extension = vscode.extensions.getExtension('ibmicli.ibmicli');
+  const bindings = (extension && extension.packageJSON.contributes.keybindings) || [];
+  const found = bindings.find((binding) => binding.command === command);
+  return found ? found.key.replace(/\b\w/g, (c) => c.toUpperCase()) : '';
+}
+
+/* The parameter window of a task that has some. The CLI supplies groups,
+ * values and proposals as this run would use them; only what is changed
+ * here goes back, as -var group.KEYWORD=VALUE (objlib=, objname= for the
+ * target). null means cancelled. */
+let paramsPanel = null;
+
+async function askParams(task, document) {
+  if (!task.params) return {};
+  let found;
+  try {
+    found = await cli(
+      ['run', task.name, '-src', document.uri.fsPath, '--params', ...projectArgs(document)],
+      workspaceOf(document)
+    );
+  } catch (error) {
+    vscode.window.showErrorMessage(`ibmicli: ${error.message}`);
+    return null;
+  }
+  if (!found.groups.length) return {};
+  return new Promise((resolve) => {
+    if (paramsPanel) paramsPanel.dispose();
+    const panel = vscode.window.createWebviewPanel(
+      'ibmicliParams',
+      `${task.name} ${path.basename(document.uri.fsPath)}`,
+      vscode.ViewColumn.Active,
+      { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [] }
+    );
+    paramsPanel = panel;
+    let result = null;
+    panel.webview.onDidReceiveMessage((message) => {
+      result = message.values || null;
+      panel.dispose();
+    });
+    panel.onDidDispose(() => {
+      if (paramsPanel === panel) paramsPanel = null;
+      resolve(result);
+    });
+    panel.webview.html = paramsHtml(task, path.basename(document.uri.fsPath), found);
+  });
+}
+
+/* One field per parameter. Enter runs, Esc cancels, an empty field leaves
+ * the parameter out of the command. The list of values is our own: a native
+ * datalist hides those not matching the value already in the field. The
+ * footer shows the commands as they change: the CLI supplies the steps, only
+ * the parameter groups are filled here. */
+function paramsHtml(task, file, found) {
+  const groups = found.groups;
+  /* '<' cannot appear in the script: it could close its tag. */
+  const data = JSON.stringify({ steps: found.steps, values: found.values }).replace(/</g, '\\u003c');
+  const nonce = crypto.randomBytes(16).toString('base64');
+  /* Where the objects go: the environment's library and the member's name,
+   * changed only for this run. Empty means the default. */
+  const target = found.target || [];
+  const targetRows = target.map((item) =>
+    `<label data-name="${escapeHtml(item.name)}"><span>${escapeHtml(item.name.toUpperCase())}</span>` +
+    `<input name="${escapeHtml(item.name)}" value="${escapeHtml(item.default)}" placeholder="${escapeHtml(item.default)}"` +
+    ` data-target="1" data-values="[]" autocomplete="off" spellcheck="false"></label>`
+  );
+  const targetSection = target.length ? `<fieldset><legend>DESTINATION</legend>${targetRows.join('')}</fieldset>` : '';
+  const sections = groups.map((group) => {
+    const rows = group.params.map((param) => {
+      const id = `${group.name}.${param.name}`;
+      const values = escapeHtml(JSON.stringify(param.values));
+      return (
+        `<label data-name="${escapeHtml(param.name.toLowerCase())}"><span>${escapeHtml(param.name)}</span>` +
+        `<input name="${escapeHtml(id)}" value="${escapeHtml(param.default)}" placeholder="IBM default"` +
+        ` data-values="${values}" autocomplete="off" spellcheck="false"></label>`
+      );
+    });
+    return `<fieldset><legend>${escapeHtml(group.name.toUpperCase())}</legend>${rows.join('')}</fieldset>`;
+  });
+  return `<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}';">
+<style>
+  body { font-family: var(--vscode-font-family); font-size: var(--vscode-font-size);
+         color: var(--vscode-foreground); background: var(--vscode-editor-background); padding: 0 16px 24px; }
+  header { position: sticky; top: 0; z-index: 1; display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+           padding: 12px 0; background: var(--vscode-editor-background); }
+  header strong { margin-right: auto; }
+  input { font-family: var(--vscode-editor-font-family); font-size: var(--vscode-editor-font-size);
+          color: var(--vscode-input-foreground); background: var(--vscode-input-background);
+          border: 1px solid var(--vscode-input-border, transparent); padding: 4px 6px; min-width: 0; }
+  input:focus, button:focus { outline: 1px solid var(--vscode-focusBorder); }
+  input::placeholder { color: var(--vscode-input-placeholderForeground); }
+  button { font: inherit; border: 0; padding: 5px 14px; cursor: pointer;
+           color: var(--vscode-button-foreground); background: var(--vscode-button-background); }
+  button.other { color: var(--vscode-button-secondaryForeground); background: var(--vscode-button-secondaryBackground); }
+  fieldset { border: 1px solid var(--vscode-panel-border); margin: 0 0 16px; padding: 8px 12px 12px;
+             display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 6px 20px; }
+  legend { font-weight: 600; padding: 0 6px; }
+  label { display: grid; grid-template-columns: 96px 1fr; align-items: center; }
+  label.changed span { font-weight: 700; color: var(--vscode-textLink-foreground); }
+  #list { position: absolute; z-index: 2; margin: 0; padding: 0; list-style: none; overflow: auto; max-height: 220px;
+          background: var(--vscode-dropdown-background, var(--vscode-input-background));
+          border: 1px solid var(--vscode-focusBorder); font-family: var(--vscode-editor-font-family);
+          font-size: var(--vscode-editor-font-size); }
+  #list li { padding: 3px 8px; cursor: pointer; }
+  #list li:hover, #list li.active { background: var(--vscode-list-hoverBackground, #8884); }
+  footer { position: sticky; bottom: 0; z-index: 1; max-height: 40vh; overflow: auto; padding: 8px 0 12px;
+           background: var(--vscode-editor-background); border-top: 1px solid var(--vscode-panel-border); }
+  footer pre { margin: 0 0 6px; padding: 6px 10px; white-space: pre-wrap; overflow-wrap: anywhere;
+               font-family: var(--vscode-editor-font-family); font-size: var(--vscode-editor-font-size);
+               background: var(--vscode-textCodeBlock-background); }
+  footer b { color: var(--vscode-textLink-foreground); }
+  [hidden] { display: none !important; }
+</style></head>
+<body><form><header><strong>${escapeHtml(task.name)} ${escapeHtml(file)}</strong>
+<input id="filter" placeholder="filter parameters" autocomplete="off" spellcheck="false">
+<button type="submit">Run (Enter)</button><button type="button" class="other" id="cancel">Cancel (Esc)</button>
+</header>${targetSection}${sections.join('')}</form><footer id="preview"></footer><ul id="list" hidden></ul>
+<script nonce="${nonce}">
+  const api = acquireVsCodeApi();
+  const form = document.querySelector('form');
+  const filter = document.getElementById('filter');
+  const fields = Array.from(form.querySelectorAll('input[name]'));
+  /* A target field compares in uppercase, and empty is its default. */
+  const current = (field) => (field.dataset.target ? field.value.trim().toUpperCase() || field.defaultValue : field.value.trim());
+  const changed = (field) => current(field) !== field.defaultValue;
+  const targetOf = (name) => fields.find((field) => field.dataset.target && field.name === name);
+  /* The commands as they would run; changed parameters stand out. */
+  const data = ${data};
+  const preview = document.getElementById('preview');
+  const filled = (text) => text.replace(/\\{(\\w+)\\}/g, (all, name) => {
+    const field = targetOf(name);
+    if (field) return current(field);
+    return Object.hasOwn(data.values, name) ? data.values[name] : all;
+  });
+  const targetNode = (name) => {
+    const field = targetOf(name);
+    const node = document.createElement(field && changed(field) ? 'b' : 'span');
+    node.textContent = field ? current(field) : '{' + name + '}';
+    return node;
+  };
+  const groupNodes = (group) => fields
+    .filter((field) => field.name.startsWith(group + '.') && field.value.trim())
+    .flatMap((field, index) => {
+      const node = document.createElement(changed(field) ? 'b' : 'span');
+      node.textContent = field.name.slice(group.length + 1) + '(' + filled(field.value.trim()) + ')';
+      return index ? [' ', node] : [node];
+    });
+  const showPreview = () => {
+    preview.replaceChildren(...data.steps.map((step) => {
+      const line = document.createElement('pre');
+      line.append(...step.flatMap((part) => (
+        part.group ? groupNodes(part.group) : part.target ? [targetNode(part.target)] : [part.text])));
+      return line;
+    }));
+    document.documentElement.style.scrollPadding = '60px 0 ' + (preview.offsetHeight + 8) + 'px';
+  };
+  showPreview();
+  window.addEventListener('resize', showPreview);
+  form.addEventListener('input', () => {
+    showPreview();
+    fields.forEach((field) => field.parentElement.classList.toggle('changed', changed(field)));
+    const text = filter.value.trim().toLowerCase();
+    fields.forEach((field) => {
+      field.parentElement.hidden = !field.parentElement.dataset.name.includes(text);
+    });
+    form.querySelectorAll('fieldset').forEach((set) => {
+      set.hidden = !set.querySelector('label:not([hidden])');
+    });
+  });
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const values = {};
+    fields.filter(changed).forEach((field) => { values[field.name] = current(field); });
+    api.postMessage({ values: values });
+  });
+  const cancel = () => api.postMessage({});
+  document.getElementById('cancel').addEventListener('click', cancel);
+  /* Values of the focused field: click or arrows and Enter to choose,
+   * Shift+click to add one to those already there (OPTION). */
+  const list = document.getElementById('list');
+  const hide = () => { list.hidden = true; };
+  const items = () => Array.from(list.children);
+  const open = (field) => {
+    const values = JSON.parse(field.dataset.values);
+    list.replaceChildren(...values.map((value) => {
+      const item = document.createElement('li');
+      item.textContent = value;
+      return item;
+    }));
+    const box = field.getBoundingClientRect();
+    list.style.left = box.left + scrollX + 'px';
+    list.style.minWidth = box.width + 'px';
+    list.title = 'Shift+click adds the value';
+    list.hidden = !values.length;
+    /* Above the field when there is no room below. */
+    const height = list.offsetHeight;
+    const up = box.bottom + height > innerHeight && box.top > height;
+    list.style.top = (up ? box.top - height : box.bottom) + scrollY + 'px';
+  };
+  const choose = (field, value, add) => {
+    field.value = add && field.value.trim() ? field.value.trim() + ' ' + value : value;
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+    if (!add) hide();
+  };
+  fields.forEach((field) => {
+    field.addEventListener('click', () => open(field));
+    field.addEventListener('input', () => { if (document.activeElement === field && list.hidden) open(field); });
+    field.addEventListener('blur', hide);
+    field.addEventListener('keydown', (event) => {
+      const at = items().findIndex((item) => item.className);
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        if (list.hidden) { open(field); return; }
+        const next = at + (event.key === 'ArrowDown' ? 1 : -1);
+        items().forEach((item, index) => { item.className = index === next ? 'active' : ''; });
+        if (items()[next]) items()[next].scrollIntoView({ block: 'nearest' });
+      } else if (event.key === 'Enter' && !list.hidden && at >= 0) {
+        event.preventDefault();
+        choose(field, items()[at].textContent, false);
+      }
+    });
+  });
+  /* mousedown, so the field keeps the focus. */
+  list.addEventListener('mousedown', (event) => {
+    event.preventDefault();
+    const item = event.target.closest('li');
+    if (item) choose(document.activeElement, item.textContent, event.shiftKey);
+  });
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape') return;
+    if (list.hidden) cancel();
+    else hide();
+  });
+  (fields[0] || filter).focus();
+</script></body></html>`;
 }
 
 /* Leading-space -proj arguments for a terminal command. */
@@ -1117,6 +1429,135 @@ function command(name, argument) {
   );
 }
 
+/* ----------------------------------------------------------- Connection -- */
+
+/* The active connection belongs to the CLI configuration: the status bar shows
+ * it and switches it with 'conn use', the same command as in a terminal, so
+ * VS Code and the terminal always talk to the same system. Environments with
+ * their own 'conn' keep it; the CLI decides that, not this module. */
+let connItem = null;
+let watchedConfig = null;
+/* Connections seen at the last refresh: F6 offers a per-run choice only with
+ * more than one. */
+let connCount = 0;
+
+const CONN_BUTTON = {
+  iconPath: new vscode.ThemeIcon('server'),
+  tooltip: 'Run on another connection (only this time)'
+};
+
+function connections() {
+  return cli(['conn', 'ls', '--json'], undefined, { timeout: 15000 });
+}
+
+function connLabel(conn) {
+  return `${conn.name} (${conn.user}@${conn.host})`;
+}
+
+/* Show the active connection; hide the item without the CLI or connections,
+ * never with an error popup at startup. */
+async function refreshConnection() {
+  if (!connItem) return;
+  if (!resolveExecutable()) {
+    connItem.hide();
+    return;
+  }
+  let found;
+  try {
+    found = await connections();
+  } catch (error) {
+    connItem.hide();
+    return;
+  }
+  showConnection(found);
+}
+
+function showConnection(found) {
+  watchConfig(found.path);
+  connCount = found.conns.length;
+  if (!found.conns.length) {
+    connItem.hide();
+    return;
+  }
+  const active = found.conns.find((conn) => conn.active);
+  connItem.text = `$(server) ${active ? active.name : 'no connection'}`;
+  connItem.tooltip = active
+    ? `ibmicli: connection ${connLabel(active)}\nClick to switch. ` +
+      'Environments with their own conn keep it.'
+    : 'ibmicli: no active connection. Click to select one.';
+  connItem.show();
+}
+
+/* The configuration also changes from a terminal (conn use, set-conn):
+ * poll the file instead of a workspace watcher, since it lives outside it. */
+function watchConfig(file) {
+  if (!file || file === watchedConfig) return;
+  if (watchedConfig) fs.unwatchFile(watchedConfig);
+  watchedConfig = file;
+  fs.watchFile(file, { interval: 2000 }, () => refreshConnection());
+}
+
+/* Ask for a connection: { found, picked }, picked undefined when cancelled
+ * or when there is none (already explained). */
+async function pickConnection(placeHolder) {
+  let found;
+  try {
+    found = await connections();
+  } catch (error) {
+    vscode.window.showErrorMessage(`ibmicli: ${error.message}`);
+    return {};
+  }
+  connCount = found.conns.length;
+  if (!found.conns.length) {
+    vscode.window.showInformationMessage(
+      "ibmicli: no connections. Create one in a terminal with 'ibmicli set-conn NAME'."
+    );
+    return {};
+  }
+  const items = found.conns.map((conn) => ({
+    label: `${conn.active ? '$(check) ' : ''}${conn.name}`,
+    description: `${conn.user}@${conn.host}`,
+    detail: [
+      conn.envs.length ? `always used by environments ${conn.envs.join(', ')}` : '',
+      conn.missing.length ? `incomplete: missing ${conn.missing.join(', ')}` : ''
+    ].filter(Boolean).join(' - ') || undefined,
+    name: conn.name
+  }));
+  const active = found.conns.find((conn) => conn.active);
+  const picked = await vscode.window.showQuickPick(items, {
+    placeHolder: placeHolder(active ? active.name : 'none'),
+    matchOnDescription: true
+  });
+  return { found, picked };
+}
+
+/* The connection for one task run: it is passed as '-conn' and changes
+ * nothing in the configuration. */
+async function connectionForRun(task, document) {
+  const file = path.basename(document.uri.fsPath);
+  const { picked } = await pickConnection(
+    (active) => `connection for ${task.name} on ${file}, only this time (active: ${active})`
+  );
+  return picked ? picked.name : null;
+}
+
+async function switchConnection() {
+  const { found, picked } = await pickConnection(
+    (active) => `ibmicli connection (active: ${active})`
+  );
+  if (!picked) return;
+  const active = found.conns.find((conn) => conn.active);
+  if (active && picked.name === active.name) return;
+  try {
+    const now = await cli(['conn', 'use', picked.name, '--json'], undefined, { timeout: 15000 });
+    showConnection(now);
+    const chosen = now.conns.find((conn) => conn.active);
+    vscode.window.showInformationMessage(`ibmicli: connection ${chosen ? connLabel(chosen) : picked.name}`);
+  } catch (error) {
+    vscode.window.showErrorMessage(`ibmicli: ${error.message}`);
+  }
+}
+
 /* ----------------------------------------------------------- Activation -- */
 
 function activate(context) {
@@ -1446,10 +1887,11 @@ function activate(context) {
         return;
       }
       /* Even an empty task list keeps debug actions available. */
+      const connKey = connCount > 1 ? shortcutOf('ibmicli.runTaskConn') : '';
       const placeHolder = found.length
-        ? `ibmicli on ${name}`
+        ? `ibmicli on ${name}${connKey ? ` (${connKey}: on another connection)` : ''}`
         : `ibmicli on ${name} (no tasks: define them in configuration; 'ibmicli tasks')`;
-      const picked = await vscode.window.showQuickPick(
+      const { item: picked, button } = await pickItem(
         taskItems(found, context.workspaceState.get(LAST_TASK), document),
         { placeHolder: placeHolder, matchOnDescription: true }
       );
@@ -1461,15 +1903,53 @@ function activate(context) {
         return;
       }
 
-      /* Save before running tasks so deploy cannot silently upload an older on-disk version. */
-      if (
-        document.isDirty &&
-        vscode.workspace.getConfiguration('ibmicli').get('saveBeforeRun')
-      ) {
-        await document.save();
+      /* The row button: this run only on a connection chosen now. */
+      let conn;
+      if (button) {
+        conn = await connectionForRun(picked.task, document);
+        if (!conn) return;
       }
+      await launchTask(picked.task, document, conn);
+    })
+  );
 
-      runInTerminal(picked.task.name, document);
+  /* The same from the keyboard: task first, then the connection. The
+   * choice is not remembered: the next F6 uses the usual connection. */
+  subscribe(
+    vscode.commands.registerCommand('ibmicli.runTaskConn', async () => {
+      /* Pressed inside the F6 list: its highlighted task, as with the row
+       * button. A debug or project row has no connection to choose. */
+      if (taskPick) {
+        const active = taskPick.pick.activeItems[0];
+        if (active && active.task) taskPick.choose(active, true);
+        return;
+      }
+      const editor = vscode.window.activeTextEditor;
+      if (!editor) return;
+      const document = editor.document;
+      const name = path.basename(document.uri.fsPath);
+      let found;
+      try {
+        found = await tasksFor(document);
+      } catch (error) {
+        vscode.window.showErrorMessage(`ibmicli: ${error.message}`);
+        return;
+      }
+      if (!found.length) {
+        vscode.window.showInformationMessage(`ibmicli: no tasks for ${name} ('ibmicli tasks').`);
+        return;
+      }
+      const items = taskItems(found, undefined, document)
+        .filter((item) => item.task)
+        .map((item) => Object.assign({}, item, { buttons: undefined }));
+      const picked = await vscode.window.showQuickPick(items, {
+        placeHolder: `task to run on another connection, on ${name}`,
+        matchOnDescription: true
+      });
+      if (!picked) return;
+      const conn = await connectionForRun(picked.task, document);
+      if (!conn) return;
+      await launchTask(picked.task, document, conn);
     })
   );
 
@@ -1509,6 +1989,19 @@ function activate(context) {
   );
 
   subscribe(vscode.commands.registerCommand('ibmicli.clearProblems', clearProblems));
+
+  subscribe(vscode.commands.registerCommand('ibmicli.switchConn', switchConnection));
+  connItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 50);
+  connItem.command = 'ibmicli.switchConn';
+  subscribe(connItem);
+  subscribe({
+    dispose: () => {
+      if (watchedConfig) fs.unwatchFile(watchedConfig);
+      watchedConfig = null;
+      connItem = null;
+    }
+  });
+  refreshConnection();
 
   subscribe(
     vscode.commands.registerCommand('ibmicli.refresh', () => {

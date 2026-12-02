@@ -36,8 +36,9 @@ itself, with no npm and no extra setup. It adds:
 - **`/copy` and `/include` that work.** Ctrl+click or F12 opens the local
   file, even across apps and libraries. A copybook that is not local yet is
   downloaded on request into the right folder.
-- **Completion, hover, go to definition and signatures** for free-format RPG,
-  following copies recursively. Names containing `£` are supported.
+- **Completion, hover, go to definition and signatures** for RPG,
+  following copies recursively, including copies with fixed-format
+  definitions. Names containing `£` are supported.
 - **Outline** of procedures, data structures and subroutines.
 - **Compile with F6.** Your compile tasks run as VS Code tasks; compiler
   errors land in the Problems panel at the right line of your local file,
@@ -79,6 +80,7 @@ What makes this safe and reliable for agents:
 - **Safe by default.** Every command that touches IBM i has `-n` (dry run).
   `db` is read-only unless `--write` is given, so you can allow `ibmicli db`
   freely and require confirmation for `db --write`, `deploy` and `run`.
+  `rm` asks before deleting, and without a terminal refuses unless `-f`.
 
 ## How it fits together
 
@@ -86,7 +88,7 @@ There are three things to configure. Each lives in one place:
 
 | What | Where | Written by | Scope |
 | --- | --- | --- | --- |
-| **Connection**: host, user, password, CCSID | `~/.config/ibmicli/config.toml` | `ibmicli set-conn` | this machine, private (mode 600) |
+| **Connections**: one per IBM i system, with host, user, password, CCSID | `~/.config/ibmicli/config.toml`, `[conns.NAME]` | `ibmicli set-conn NAME` | this machine, private (mode 600) |
 | **Environments**: how to set up a library list | same file, `[envs.NAME]` | `ibmicli env set` | this machine |
 | **Project**: which folders are apps, and which environment and object library each app uses | `ibmiproj.toml` at the repository root | `ibmicli set-project` | the repository, committed to git, no credentials |
 
@@ -161,12 +163,14 @@ to show what they would do first.
 ### Step 1: connect to IBM i
 
 ```sh
-ibmicli set-conn
+ibmicli set-conn dev
 ```
 
 It asks for host, user and password (plus optional CCSID and debug settings,
 which you can skip with Enter), tests the FTP connection, and saves
-`~/.config/ibmicli/config.toml`. You do this once per machine.
+`~/.config/ibmicli/config.toml`. You do this once per machine and system: the
+name (`dev` here) is yours to choose, and other systems are added the same way
+(see [Connections](#connections)).
 
 ### Step 2: create an environment
 
@@ -351,17 +355,24 @@ Now in any source file:
 write it; you can also edit it. A complete example:
 
 ```toml
-# Written by set-conn
+# Optional settings: always at the top, before any [table]
+conn = "dev"                         # active connection (ibmicli conn use NAME)
+remote_charset = "iso-8859-1"        # encoding of the bytes sent over FTP
+tasks_key = "f6"                     # VS Code menu shortcut
+env = "dev"                          # active environment, for db and the shell
+
+# Connections, one per IBM i system (written by set-conn NAME)
+[conns.dev]
 host = "10.0.0.5"
 user = "MYUSER"
 password = "..."
 ccsid = "1144"                       # optional, server CCSID
-remote_charset = "iso-8859-1"        # encoding of the bytes sent over FTP
-
-# Optional settings: always at the top, before any [table]
-tasks_key = "f6"                     # VS Code menu shortcut
 debug_host = "ibmi.example.com"      # see "debug"
-env = "dev"                          # active environment, for db and the shell
+
+[conns.prod]
+host = "10.0.0.9"
+user = "MYUSER"
+password = "..."
 
 # Environments (see below)
 [envs.dev]
@@ -374,12 +385,57 @@ libl = ["MYAPP_SRC", "MYAPP_DAT", "TOOLS"]
 steps = ["WRKACTJOB"]
 ```
 
-Top-level keys such as `tasks_key` and `debug_host` must come **before** the
+Top-level keys such as `conn` and `tasks_key` must come **before** the
 first `[table]`: in TOML, a key written after `[envs.dev]` belongs to that
 environment. `ibmicli config` shows the effective values (never the password).
+A file written by an older version, with `host`, `user` and `password` at the
+top, still works as one connection named `default`; the next command that
+saves the file rewrites it as `[conns.default]` (`ibmicli conn rename default
+dev` gives it a better name).
 
 `XDG_CONFIG_HOME` moves the configuration directory; `IBMICLI_CONFIG` points
 to a specific file, useful for tests.
+
+### Connections
+
+A connection is one IBM i system. You can have as many as you like (a
+development and a production partition, or systems of different customers)
+and switch between them:
+
+| Command | Does |
+| --- | --- |
+| `ibmicli set-conn NAME` | create or edit a connection; the others are kept |
+| `ibmicli conn ls` | show all connections (never the passwords) |
+| `ibmicli conn use NAME` | choose the active connection |
+| `ibmicli conn` | show the active connection |
+| `ibmicli conn rename OLD NEW` / `conn rm NAME` | rename or remove one |
+| `ibmicli -conn NAME COMMAND ...` | use another connection for one command only |
+
+**Which connection is used**, from the strongest:
+
+1. `-conn NAME`, written **before** the command (`ibmicli -conn prod deploy ...`).
+2. The environment's `conn`, if it has one (see below): every command that
+   works with that environment talks to that system.
+3. The active connection (`conn use`). In VS Code it is shown in the status
+   bar; a click changes it, for VS Code and the terminal alike.
+
+In VS Code, F6 can run one task with `-conn` (see [VS Code](#vs-code)).
+
+```toml
+[envs.prodapp]
+conn = "prod"                        # this environment always uses prod
+curlib = "MYAPP_OBJ"
+libl = ["MYAPP_DAT"]
+```
+
+`env set` asks for it when there is more than one connection. With an
+environment's `conn`, the files of an app follow it in `deploy`, `pull`,
+`list`, `diff`, `status`, `run`, `debug`, `db` and `deploy-build-changed`; a
+command touching files of apps on two different systems stops and asks to run
+it once per connection (`status` instead compares each app on its own
+system). With more than one connection, every command says which system it
+connects to before touching it, the shell prompt shows it (`ibmicli
+prod/prodapp>`), and so do the task heading and the `db` prompt.
 
 ### Environments
 
@@ -429,7 +485,7 @@ the current library, then the library list in order, as the compiler does.
 
 | Command | Does |
 | --- | --- |
-| `ibmicli env set NAME` | create or edit an environment (asks the questions shown in step 2) |
+| `ibmicli env set NAME` | create or edit an environment (asks the questions shown in step 2, and its connection if you have several) |
 | `ibmicli env ls` | show all environments and their libraries |
 | `ibmicli env refresh NAME` / `-all` | re-read the library list from IBM i |
 | `ibmicli env use NAME` | choose the active environment for `db` and the shell |
@@ -517,7 +573,7 @@ the workspace root.
 
 | Command | Without `-proj` | With `-proj` |
 | --- | --- | --- |
-| `deploy` | `-lib` and `-file` required | taken from the file's path |
+| `deploy`, `rm` | `-lib` and `-file` required | taken from the file's path |
 | `pull` | downloads to `./LIBRARY/SOURCEFILE` | inside an app folder: into the app, with its folder mappings |
 | `list` | `-lib` and `-f` required | inside a source-file folder, both can be omitted |
 | `diff` | `-lib` and `-file` required | taken from each file's path |
@@ -525,7 +581,7 @@ the workspace root.
 | `copy`, `symbols` | no `/copy` resolution across apps | copybooks found in all apps |
 | `db` | active environment, or `-lib` | inside an app folder, or with `-from`: the app's environment |
 | `status`, `deploy-build-changed`, `debug` | not available | required |
-| `show`, `env`, `set-conn`, `config`, `vscode`, `shell` | no project needed | |
+| `show`, `env`, `conn`, `set-conn`, `config`, `vscode`, `shell` | no project needed | |
 
 ## Tasks and compiler errors
 
@@ -541,6 +597,7 @@ label = "Upload and compile"   # optional, shown in F6
 ext = ["sqlrpgle"]             # extensions it applies to; [] = all
 env = true                     # set up the environment before the first CL step
 # eventf = "QTEMP/{member}"    # only if it compiles outside {objlib}: see below
+# parameters of the CL commands, editable at each run: see "CL parameters"
 steps = [
   "ibmicli deploy -src {file} -lib {srclib} -file {srcfile}",
   "CRTSQLRPGI OBJ({objlib}/{member}) SRCFILE({srclib}/{srcfile}) SRCMBR({member}) OBJTYPE(*PGM) OPTION(*EVENTF) DBGVIEW(*SOURCE)",
@@ -701,6 +758,7 @@ locally and not deployed is checked in its remote version.
 | `{srclib}`, `{srcfile}` | source library and source file from the path |
 | `{env}` | the app's environment |
 | `{objlib}` | the app's object library, otherwise the current library |
+| `{objname}` | object name: the member, unless changed with `-var objname=` or in the F6 window |
 | `{curlib}` | the environment's current library |
 
 `-var NAME=VALUE` overrides any of them, and several pairs can follow one
@@ -708,6 +766,50 @@ locally and not deployed is checked in its remote version.
 selects the environment. A task that uses no source placeholder needs no
 `-src`. A nested `ibmicli` step receives neither `-proj` nor `-var`, which is
 why the deploy step above passes `-lib {srclib} -file {srcfile}`.
+
+### CL parameters
+
+Parameters that change from one run to another need no task of their own.
+A group holds the parameters of a command, and its placeholder in a step
+becomes those that have a value:
+
+```toml
+[params.crtpgm]                  # shared by every task
+ACTGRP = ["{member}", "*CALLER", "*NEW"]                  # values proposed
+USRPRF = ["*USER", "*OWNER"]
+REPLACE = { default = "*YES", values = ["*YES", "*NO"] }  # default and values
+
+[tasks.buildcl]
+ext = ["clle"]
+env = true
+steps = [
+  "CRTCLMOD MODULE({objlib}/{objname}) SRCFILE({srclib}/{srcfile}) SRCMBR({member}) OPTION(*EVENTF)",
+  "CRTPGM PGM({objlib}/{objname}) MODULE({objlib}/{objname}) {crtpgm}",
+]
+
+[tasks.buildcl.params.crtpgm]    # what is different in this task
+ACTGRP = "{member}"              # default only
+```
+
+- **In VS Code**, choosing the task in F6 opens a window with one field per
+  parameter, already holding the values of this run. Enter runs, Esc
+  cancels. An empty field leaves the parameter out: the IBM default applies.
+  Click a field, or press the down arrow, for the proposed values; any other
+  can be typed. Shift+click adds a value to those there, for `OPTION`. Below
+  the fields, the commands of the task change as you type. When the steps
+  use `{objlib}` or `{objname}`, a DESTINATION group on top changes the
+  object library and name for this run only (empty: the default one).
+- **From the command line**, and in `deploy-build-changed`, there is no
+  window: the defaults apply, or `-var GROUP.KEYWORD=VALUE`
+  (`-var crtpgm.ACTGRP=*NEW "crtpgm.USRPRF=*OWNER"`). An empty value leaves
+  the parameter out. The destination is `-var objlib=LIB objname=NAME`.
+- `CRTPGM` and `CRTSRVPGM` with `REPLACE(*YES)` ignore `USRPRF` and `AUT`
+  when the object exists and keep its old ones: a changed `USRPRF` counts for
+  new objects only.
+- A task that includes another (`task: buildcl`) has its parameters, and its
+  own defaults win. Values can use the placeholders above. Parameters work
+  only in CL steps, and cannot contain double quotes.
+- To add a parameter, write its line in `[params.GROUP]` of `config.toml`.
 
 ### Compiler errors
 
@@ -747,13 +849,25 @@ npm and finds `ibmiproj.toml` by itself.
 
 - **F6** lists the tasks for the current file, compare with IBM i, run SQL,
   debug, and project-wide deploy/build (which asks for confirmation).
+- **The status bar** shows the active connection; a click (or "switch
+  connection" in F6) changes it with `ibmicli conn use`, so the terminal
+  follows. Environments with their own `conn` keep it.
+- **One task on another connection**: with more than one connection, each
+  task in F6 has a server button; click it, choose the connection, and that
+  run goes through `ibmicli -conn NAME run ...`, even when the app's
+  environment names its own `conn`. From the keyboard, **Ctrl+F6**: in
+  the editor it lists the tasks and then the connections; inside the F6
+  list it does the same as the button on the highlighted task. Nothing is
+  saved: the next F6 uses the usual connection.
 - **Ctrl+click / F12** on a `/copy` opens it, offering to download it if
   missing.
 - Completion, hover, go to definition, signatures and Outline cover RPG
   declarations, including those in copybooks.
 - Compare and SQL results are shown in memory; no files are written.
 
-The shortcut is `tasks_key` in `config.toml` (default `f6`); changing it needs
+The shortcut is `tasks_key` in `config.toml` (default `f6`; Ctrl plus the
+same key runs a task on another connection, unless `tasks_key` already has
+Ctrl); changing it needs
 `ibmicli vscode install`, changing tasks does not. Set `ibmicli.executable` in
 VS Code settings if the CLI is not found.
 
@@ -789,6 +903,27 @@ ibmicli deploy -src MYAPP/MYAPP_SRC/QRPGLESRC/HELLO.sqlrpgle -proj ibmiproj.toml
 ibmicli deploy -src HELLO.sqlrpgle -lib MYAPP_SRC -file QRPGLESRC -n
 ```
 
+**Member text.** Write `%TEXT` and the description in a comment in the
+first 20 lines of the source, in the comment syntax of its language; the
+deploy sets it as the member text (the one PDM shows), and compiles with
+`TEXT(*SRCMBRTXT)`, the default, pass it on to the object:
+
+```
+**FREE
+// %TEXT CGI gestione codifica
+```
+
+```
+      * %TEXT Codifica - lavori giornalieri
+/* %TEXT Pulizia giornaliera */
+-- %TEXT Vista ordini aperti
+```
+
+The text ends at the end of the line (a closing `*/` is dropped) and is cut
+to 50 characters. `-text 'DESCRIPTION'` sets it for a single file instead of
+`%TEXT`, and `-text ''` blanks it. Without either, the member text is left
+as it is. `-n` shows the text that would be set.
+
 ### pull
 
 Download members. Choose `-mbr`, `-mbrs A,B` or `-all` with `-lib`/`-file`, or
@@ -800,6 +935,22 @@ Existing files are skipped unless `-f`. Extensions come from `[pull_ext]` in
 ```sh
 ibmicli pull -path MYAPP_SRC/QRPGLESRC,HELLO -n
 ibmicli pull -lib MYAPP_SRC -file QRPGLESRC -all -proj ../ibmiproj.toml -n
+```
+
+### rm
+
+Delete members on IBM i together with their local files. Choose `-src FILE`
+or `-srcs FILE1,FILE2` (there is no `-all`); library, source file and
+member are found as in `deploy`. It lists what it will delete and asks for
+confirmation; `-f` skips the question, and is required without a terminal
+(an AI agent, a script). The member goes first: if IBM i refuses it (for
+example because it is in use), the local file is kept. A member that is not
+on IBM i only removes the local file, and a local file that is already gone
+only removes the member. `-n` shows the plan without connecting.
+
+```sh
+ibmicli rm -src MYAPP/MYAPP_SRC/QRPGLESRC/OLDPGM.sqlrpgle -proj ibmiproj.toml -n
+ibmicli rm -srcs OLD1.rpgle,OLD2.rpgle -lib MYAPP_SRC -file QRPGLESRC
 ```
 
 ### list
@@ -858,7 +1009,8 @@ ibmicli copy -from MYAPP/MYAPP_SRC/QRPGLESRC/HELLO.sqlrpgle -all -pull -proj ibm
 
 ### symbols
 
-List free-format RPG declarations, following copybooks. `-local` excludes
+List RPG declarations, following copybooks. Fixed-format definitions (D
+specifications) are read in copybooks only. `-local` excludes
 copybooks, `-copies` shows only them, `-k KIND` filters by kind, `--stdin`
 reads the source from stdin. Never transfers files.
 
@@ -896,7 +1048,8 @@ Until you commit, running it again uploads the same files again.
 
 Prepare the settings to debug a program with IBM's extension; VS Code runs it
 from F6. `-sep` prepares a service entry point instead of a batch job.
-Requires `-proj`. Two keys in `config.toml` (asked by `set-conn`):
+Requires `-proj`. Two keys of the connection (asked by `set-conn NAME`): that
+of the app's environment if it names one, otherwise the active one.
 
 - `debug_host`: the IBM i **host name** covered by its TLS certificate, not
   the IP address.
@@ -939,14 +1092,16 @@ ibmicli db --check
 ### set-conn, set-project, env, config
 
 ```sh
-ibmicli set-conn                 # connection settings; --no-test skips the checks
+ibmicli set-conn prod            # create or edit a connection; --no-test skips the checks
+ibmicli conn use prod            # see "Connections"
 ibmicli set-project MYAPP -env dev -objlib MYAPP_OBJ -proj ibmiproj.toml
 ibmicli env ls                   # see "Environments"
 ibmicli config                   # effective settings, without the password
 ```
 
-`set-conn` keeps your environments, tasks and other settings when it rewrites
-the file.
+`set-conn` keeps your other connections, environments, tasks and settings
+when it rewrites the file. On an existing connection, Enter at the password
+prompt keeps the current password.
 
 ### vscode
 
@@ -988,7 +1143,8 @@ download, its own configuration, the `sql>` history, and `db --out FILE`.
 
 | Message or symptom | What to do |
 | --- | --- |
-| `configuration not found` | Run `ibmicli set-conn` |
+| `configuration not found` | Run `ibmicli set-conn NAME` |
+| `these files use different connections` | The files belong to apps whose environments name different systems: run the command once per connection, or choose one with `-conn NAME` |
 | `missing library and source file` | Pass `-proj FILE` for a file inside an app, or `-lib`/`-file` |
 | `task ... is missing {srclib}, ...` | Pass `-proj FILE`, or the values with `-var` |
 | Pulled files end up outside the app | Run `pull` from inside the app folder |

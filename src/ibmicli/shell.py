@@ -50,9 +50,9 @@ class Shell:
         self.app = app
         self.commands = _commands(app)
         self.cfg: Config | None = None
-        # When credentials change inside the shell,
-        # replace the pinned FTP session.
-        self.connected_as: tuple[str, str, str] | None = None
+        # When connections change inside the shell (set-conn, conn rm),
+        # close the shared FTP sessions.
+        self.connected_as: tuple | None = None
 
     def loop(self) -> int:
         self._refresh()
@@ -92,24 +92,41 @@ class Shell:
             self.cfg = None
 
         current = (
-            (self.cfg.host, self.cfg.user, self.cfg.password) if self.cfg else None
+            tuple(sorted((name, c.host, c.user, c.password, c.ccsid)
+                         for name, c in self.cfg.conns.items()))
+            if self.cfg else None
         )
         if current != self.connected_as:
             sessions.unpin()
             if self.cfg is not None:
-                sessions.pin(self.cfg)
+                sessions.pin()
             self.connected_as = current
+
+    def _system(self) -> str:
+        """Connection of the active environment, or the active one."""
+        if self.cfg is None:
+            return ""
+        env = self.cfg.env()
+        return env.conn if env is not None and env.conn else self.cfg.selected
 
     def _prompt(self) -> str:
         env = self.cfg.env() if self.cfg else None
-        return f"ibmicli {env.name}> " if env else "ibmicli> "
+        # With several systems the prompt always says which one.
+        system = self._system() if self.cfg and len(self.cfg.conns) > 1 else ""
+        where = "/".join(part for part in (system, env.name if env else "") if part)
+        return f"ibmicli {where}> " if where else "ibmicli> "
 
     def _banner(self) -> None:
         print(f"ibmicli {__version__} - interactive shell")
         if self.cfg is None:
             output.error("missing or incomplete configuration: run 'set-conn' here")
         else:
-            print(f"connection: {self.cfg.user}@{self.cfg.host} (opens on the first command)")
+            name = self._system()
+            conn = self.cfg.conns.get(name)
+            if conn is None:
+                print("connection: none (set-conn NAME, conn use NAME)")
+            else:
+                print(f"connection: {name}, {conn.user}@{conn.host} (opens on the first command)")
             env = self.cfg.env()
             name = env.name if env else "none (env use NAME)"
             print(f"environment:     {name}")

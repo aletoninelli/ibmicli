@@ -22,7 +22,7 @@ wheels = [
 
 [[package]]
 name = "ibmicli"
-version = "0.2.0"
+version = "0.6.1"
 source = { editable = "." }
 dependencies = [
     { name = "prompt-toolkit" },

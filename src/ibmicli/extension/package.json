@@ -1,7 +1,7 @@
 {
   "name": "ibmicli",
   "displayName": "ibmicli",
-  "description": "Run ibmicli tasks with F6 and show compiler diagnostics in Problems. Open and download copies, complete RPG symbols, compare remote members, run cursor SQL, and launch IBM i batch or service-entry-point debugging.",
+  "description": "Run ibmicli tasks with F6 and show compiler diagnostics in Problems. Switch the IBM i connection from the status bar. Open and download copies, complete RPG symbols, compare remote members, run cursor SQL, and launch IBM i batch or service-entry-point debugging.",
   "version": "0.0.0",
   "publisher": "ibmicli",
   "license": "MIT",
@@ -19,6 +19,8 @@
     "onCommand:ibmicli.diffRemote",
     "onCommand:ibmicli.runSql",
     "onCommand:ibmicli.clearProblems",
+    "onCommand:ibmicli.switchConn",
+    "onCommand:ibmicli.runTaskConn",
     "workspaceContains:**/ibmiproj.toml"
   ],
   "contributes": {
@@ -68,6 +70,16 @@
         "title": "ibmicli: clear compiler problems",
         "category": "ibmicli",
         "icon": "$(clear-all)"
+      },
+      {
+        "command": "ibmicli.switchConn",
+        "title": "ibmicli: switch connection (IBM i system)",
+        "category": "ibmicli"
+      },
+      {
+        "command": "ibmicli.runTaskConn",
+        "title": "ibmicli: run a task on the open file with another connection (only this time)",
+        "category": "ibmicli"
       },
       {
         "command": "ibmicli.refresh",
@@ -131,6 +143,11 @@
         "command": "ibmicli.runTask",
         "key": "f6",
         "when": "editorTextFocus"
+      },
+      {
+        "command": "ibmicli.runTaskConn",
+        "key": "ctrl+f6",
+        "when": "editorTextFocus || ibmicli.taskPick"
       },
       {
         "command": "ibmicli.openCopy",

@@ -52,7 +52,6 @@ def run(
         output.error(f"{source}: file not found")
         return 2
 
-    host = _host(cfg)
     found = prj.resolve(cfg, project, source)
     # Only the project supplies library and environment; no path guessing.
     if found is None:
@@ -63,6 +62,9 @@ def run(
             "       debug requires a source in a declared project app"
         )
     env = found.env
+    # Debug host, user and password are those of the environment's system.
+    cfg = cfg.for_env(env)
+    host = _host(cfg)
     member, ext = split_file(source)
     library = prj.object_library(found.app, env)
     if not library:
@@ -106,8 +108,8 @@ def run(
 def _host(cfg: Config) -> str:
     """Validated Debug Service hostname; reject missing values and IP addresses."""
     where = (
-        f"       set it in {cfg.path} at the top of the file, before any\n"
-        "       [table] (after a table it would belong to that table):\n"
+        f"       set it with 'ibmicli set-conn {cfg.selected}', or in {cfg.path}\n"
+        f"       in the [conns.{cfg.selected}] table:\n"
         "         debug_host = \"ibmi.example.com\""
     )
     why = (
@@ -175,8 +177,8 @@ def _batch(
     if not command:
         raise ConfigError(
             "missing 'debug_batch': the command that submits the program for\n"
-            f"       debug. Set it in {cfg.path}, at the top of the file before\n"
-            "       any [table], for example:\n"
+            f"       debug. Set it with 'ibmicli set-conn {cfg.selected}', or in\n"
+            f"       {cfg.path} in the [conns.{cfg.selected}] table, for example:\n"
             f"         debug_batch = \"{BATCH_EXAMPLE}\"\n"
             "       uses task placeholders: ibmicli tasks --guide"
         )

@@ -1,76 +1,99 @@
-"""Prompt for and save global connection settings."""
+"""Prompt for and save one connection ([conns.NAME]) in global configuration.
+
+Other connections, environments and tasks are kept as they are.
+"""
 
 from __future__ import annotations
+
+from dataclasses import replace
 
 import typer
 
 from .. import config as cfgmod
-from ..config import Config
+from ..config import Config, Conn
 from ..session import Session, SessionError
+from . import conn as conn_cmd
 from . import db as db_cmd
 from . import debug as debug_cmd
 
 
-def run(force: bool = False, test: bool = True) -> int:
+def run(name: str | None = None, force: bool = False, test: bool = True) -> int:
     path = cfgmod.config_path()
-    existing: Config | None = None
+    cfg: Config | None = None
     if path.is_file():
         try:
-            existing = cfgmod.load()
-        except cfgmod.ConfigError:
-            existing = None
-        if not force:
-            typer.echo(f"Configuration already exists at {path}")
-            if not typer.confirm("Replace connection settings?", default=False):
-                return 0
+            # -conn does not apply here: this command chooses its own.
+            with cfgmod.forcing(""):
+                cfg = cfgmod.load()
+        except cfgmod.ConfigError as exc:
+            typer.echo(f"Current configuration unreadable: {str(exc).splitlines()[0]}", err=True)
+            if not typer.confirm("Start a new configuration (environments and tasks are lost)?",
+                                 default=False):
+                return 1
+    if cfg is None:
+        cfg = Config(path=path)
 
-    typer.echo("IBM i connection settings (saved only in this local configuration file).")
-    host = typer.prompt("Hostname or IP", default=existing.host if existing else None)
-    user = typer.prompt("User", default=existing.user if existing else None)
-    password = typer.prompt("Password", hide_input=True, confirmation_prompt=True)
+    if not name:
+        if cfg.conns:
+            typer.echo(f"Existing connections: {', '.join(sorted(cfg.conns))}")
+        name = typer.prompt(
+            "Connection name", default=cfg.active_conn or (None if cfg.conns else "default")
+        )
+    name = conn_cmd.check_name(name)
+    existing = cfg.conns.get(name)
+    if existing and not force:
+        typer.echo(f"Connection '{name}' already exists in {path}")
+        if not typer.confirm(f"Replace the settings of '{name}'?", default=False):
+            return 0
+
+    typer.echo(f"IBM i connection '{name}' (saved only in this local configuration file).")
+    host = typer.prompt("Hostname or IP", default=existing.host if existing else None).strip()
+    user = typer.prompt("User", default=existing.user if existing else None).strip()
+    password = _password(existing)
     ccsid = typer.prompt(
         "Override CCSID (empty = job default)",
         default=(existing.ccsid if existing and existing.ccsid else ""),
         show_default=bool(existing and existing.ccsid),
     ).strip()
-    debug_host, debug_batch = _debug(existing, test)
+    if existing:
+        debug_host, debug_batch = _debug(existing.debug_host, existing.debug_batch, test)
+    else:
+        debug_host, debug_batch = _debug(*_proposals(cfg, host), test)
+        if not debug_host:
+            debug_batch = ""  # Skipped: a proposal is not saved unconfirmed.
 
-    cfg = Config(
-        host=host.strip(),
-        user=user.strip(),
-        password=password,
-        path=path,
-        ccsid=ccsid or None,
-        set_srctype=existing.set_srctype if existing else True,
-        local_charset=existing.local_charset if existing else "utf-8",
-        remote_charset=existing.remote_charset if existing else "iso-8859-1",
-        debug_host=debug_host,
-        debug_batch=debug_batch,
-        srctype=dict(existing.srctype) if existing else {},
-        pull_ext=dict(existing.pull_ext) if existing else {},
-        # Preserve environments when changing connection settings.
-        envs=dict(existing.envs) if existing else {},
-        # Preserve user tasks; never create implicit default tasks.
-        tasks=dict(existing.tasks) if existing else {},
-        build=dict(existing.build) if existing else {},
-        tasks_key=existing.tasks_key if existing else cfgmod.TASKS_KEY,
-        active=existing.active if existing else "",
-    )
+    conn = Conn(name=name, host=host, user=user, password=password, ccsid=ccsid or None,
+                debug_host=debug_host, debug_batch=debug_batch)
+    # The test uses the new connection without touching the saved file.
+    trial = replace(cfg, conns={**cfg.conns, name: conn}, selected=name, selected_by="")
 
     if test:
-        typer.echo(f"Testing connection to {cfg.host}...")
+        typer.echo(f"Testing connection to {host}...")
         try:
-            with Session(cfg) as session:
+            with Session(trial) as session:
                 session.ftp  # Open and authenticate.
             typer.echo("Connection succeeded.")
         except SessionError as exc:
             typer.echo(f"Connection failed: {exc}", err=True)
             if not typer.confirm("Save anyway?", default=True):
                 return 1
-        _odbc(cfg)
+        _odbc(trial)
+
+    first = not cfg.conns
+    cfg.conns[name] = conn
+    # The first connection becomes active; switching to another one is
+    # always a choice, because every command then talks to that system.
+    if cfg.active_conn not in cfg.conns or cfg.active_conn == name:
+        cfg.active_conn = name
+    elif typer.confirm(f"Use connection '{name}' now (active: '{cfg.active_conn}')?",
+                       default=False):
+        cfg.active_conn = name
 
     saved = cfgmod.save(cfg)
-    typer.echo(f"Configuration saved to {saved} (mode 600).")
+    typer.echo(f"Connection '{name}' saved to {saved} (mode 600); active: '{cfg.active_conn}'.")
+    if not first:
+        typer.echo("Switch with 'ibmicli conn use NAME'; list with 'ibmicli conn ls'.")
+        return 0
     typer.echo("Commands now work from any folder:")
     typer.echo("  ibmicli deploy -lib MYAPP_SRC -file QRPGLESRC -src HELLO.sqlrpgle")
     typer.echo("Next: 'ibmicli env set NAME' for the environment library list, then")
@@ -80,6 +103,23 @@ def run(force: bool = False, test: bool = True) -> int:
         typer.echo("No tasks are configured; define the compilation steps you need.")
         typer.echo("See 'ibmicli tasks --guide' for step types and placeholders.")
     return 0
+
+
+def _password(existing: Conn | None) -> str:
+    """New password, or the current one kept with an empty answer."""
+    keep = bool(existing and existing.password)
+    while True:
+        first = typer.prompt(
+            "Password" + (" (Enter keeps the current one)" if keep else ""),
+            hide_input=True, default="" if keep else None, show_default=False,
+        )
+        if not first and keep:
+            return existing.password  # type: ignore[union-attr]
+        if not first:
+            continue
+        if typer.prompt("Repeat for confirmation", hide_input=True) == first:
+            return first
+        typer.echo("Error: the two entered values do not match.", err=True)
 
 
 def _odbc(cfg: Config) -> None:
@@ -94,16 +134,29 @@ def _odbc(cfg: Config) -> None:
         typer.echo("After fixing the problem, run: ibmicli db --check")
 
 
-def _debug(existing: Config | None, test: bool) -> tuple[str, str]:
+def _proposals(cfg: Config, host: str) -> tuple[str, str]:
+    """Debug answers to propose for a new connection.
+
+    debug_host only from a connection to the same host: the same system has
+    the same Debug Service, another one does not. debug_batch also from the
+    active connection: the submission command rarely depends on the system.
+    They are proposals, confirmed with Enter, never saved by themselves.
+    """
+    active = cfg.conns.get(cfg.active_conn)
+    same = [conn for conn in cfg.conns.values() if conn.host.strip() == host]
+    model = active if active in same else (same[0] if same else None)
+    batch_from = model or active
+    return (model.debug_host if model else "",
+            batch_from.debug_batch if batch_from else "")
+
+
+def _debug(old_host: str, old_batch: str, test: bool) -> tuple[str, str]:
     """Prompt for optional debug hostname and batch command during setup.
 
     Validate TLS immediately: an IP can appear to work for batch debugging
     but fail when the IBM extension verifies a SEP connection. An empty
     hostname skips debug configuration.
     """
-    old_host = existing.debug_host if existing else ""
-    old_batch = existing.debug_batch if existing else ""
-
     typer.echo("")
     typer.echo("VS Code debug (optional: press Enter with an empty value to skip).")
     typer.echo("Use the system HOSTNAME covered by the Debug Service certificate;")

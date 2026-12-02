@@ -8,7 +8,8 @@ Unprefixed steps are CL commands, including misspelled local commands.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, replace
 from string import Formatter
 
 # A CLI-prefixed step reenters the same command application.
@@ -60,6 +61,7 @@ PLACEHOLDERS: tuple[tuple[str, str], ...] = (
     ("srcfile", "source file: project folder in LIBRARY/SOURCEFILE/file"),
     ("env", "environment name: 'env' of the source app"),
     ("objlib", "object library: app 'objlib', otherwise the current library"),
+    ("objname", "object name: the member, unless changed with -var objname= or in F6"),
     ("srclib", "source library: library folder in the app"),
     ("curlib", "environment current library"),
 )
@@ -67,20 +69,37 @@ PLACEHOLDERS: tuple[tuple[str, str], ...] = (
 KNOWN = {name for name, _ in PLACEHOLDERS}
 
 # Where OPTION(*EVENTF) writes when the task does not say otherwise:
-# OBJ({objlib}/{member}). A task compiling elsewhere (QTEMP, a sandbox,
+# OBJ({objlib}/{objname}). A task compiling elsewhere (QTEMP, a sandbox,
 # a build program with its own OBJLIB) writes its own 'eventf'.
-EVENTF_DEFAULT = "{objlib}/{member}"
+EVENTF_DEFAULT = "{objlib}/{objname}"
 
 # Source-dependent placeholders require -src.
 # Standalone shell or CL tasks need no invented member.
 SOURCE = frozenset(
-    {"member", "file", "dir", "name", "ext", "srctype", "srcfile"}
+    {"member", "objname", "file", "dir", "name", "ext", "srctype", "srcfile"}
 )
 
 # Environment or project-dependent values.
 # Tasks without these values or environment setup
 # can run without an environment.
 FROM_ENV = frozenset({"env", "objlib", "srclib", "curlib"})
+
+
+@dataclass(frozen=True)
+class Param:
+    """A CL parameter of a group: KEYWORD(value) when the value is not empty.
+
+    default None means not written here: an included task or the [params]
+    catalog can supply it. An empty default is explicit.
+    """
+
+    name: str
+    default: str | None = None
+    values: tuple[str, ...] = ()  # Proposed in the window; others are accepted.
+
+
+# Group -> keyword -> parameter, in configuration order.
+Groups = dict[str, dict[str, Param]]
 
 
 @dataclass(frozen=True)
@@ -95,6 +114,17 @@ class Task:
     # LIBRARY/MEMBER of the event file read after a failed compilation,
     # with placeholders. Empty means EVENTF_DEFAULT.
     eventf: str = ""
+    # Parameter groups written in the task: {crtpgm} in a step becomes all
+    # the parameters of group crtpgm that have a value. Pairs, so the task
+    # stays hashable. tasks_for() completes them with the [params] catalog.
+    params: tuple[tuple[str, tuple[Param, ...]], ...] = ()
+    # Groups or parameters written wrong, for problems().
+    params_errors: tuple[str, ...] = ()
+
+    @property
+    def groups(self) -> Groups:
+        """Parameter groups by name and keyword."""
+        return {group: {p.name: p for p in params} for group, params in self.params}
 
     @property
     def title(self) -> str:
@@ -169,6 +199,56 @@ def used(step: str) -> list[str]:
     return found
 
 
+def param_ref(name: str) -> tuple[str, str]:
+    """A -var name: 'crtpgm.usrprf' -> ('crtpgm', 'USRPRF')."""
+    group, _, keyword = name.partition(".")
+    return group.lower(), keyword.upper()
+
+
+def merged(outer: Groups, inner: Groups) -> Groups:
+    """Groups of both; outer defaults and values win, inner order is kept."""
+    found: Groups = {group: dict(params) for group, params in inner.items()}
+    for group, params in outer.items():
+        mine = found.setdefault(group, {})
+        for name, param in params.items():
+            under = mine.get(name)
+            mine[name] = param if under is None else Param(
+                name,
+                under.default if param.default is None else param.default,
+                param.values or under.values,
+            )
+    return found
+
+
+def with_catalog(task: Task, catalog: Groups, errors: tuple[str, ...] = ()) -> Task:
+    """Task completed with the [params] groups its steps use."""
+    names = {holder for step in task.steps if kind_of(step) != TASK
+             for holder in used(step)}
+    shared = {group: params for group, params in catalog.items() if group in names}
+    if not shared and not (errors and names - KNOWN):
+        return task
+    groups = merged(task.groups, shared)
+    return replace(
+        task,
+        params=tuple((group, tuple(params.values())) for group, params in groups.items()),
+        params_errors=(*task.params_errors, *errors),
+    )
+
+
+def filled(text: str, values: dict[str, str]) -> str:
+    """Replace built-in placeholders that have a value; leave other braces alone."""
+    return re.sub(
+        r"\{(\w+)\}",
+        lambda match: (values.get(match[1]) or match[0]) if match[1] in KNOWN else match[0],
+        text,
+    )
+
+
+def in_value(text: str) -> list[str]:
+    """Built-in placeholders inside a parameter value."""
+    return [name for name in re.findall(r"\{(\w+)\}", text) if name in KNOWN]
+
+
 def problems(task: Task, known: set[str] | None = None) -> list[str]:
     """Definition problems that can be found without source or environment values.
 
@@ -196,8 +276,13 @@ def problems(task: Task, known: set[str] | None = None) -> list[str]:
                 found.append(f"'task: {name}' does not exist")
             continue
         for placeholder in used(step):
-            if placeholder not in KNOWN:
-                found.append(f"unknown placeholder {{{placeholder}}} in: {step}")
+            if placeholder in KNOWN:
+                continue
+            if placeholder not in task.groups:
+                found.append(f"unknown placeholder {{{placeholder}}} in: {step}"
+                             f" (a group of parameters goes in [params.GROUP])")
+            elif kind not in (CL, JOB):
+                found.append(f"{{{placeholder}}}: parameters work only in CL steps, not in: {step}")
     if task.eventf:
         library, slash, member = task.eventf.partition("/")
         if not slash or not library.strip() or not member.strip() or "/" in member:
@@ -205,6 +290,7 @@ def problems(task: Task, known: set[str] | None = None) -> list[str]:
         for placeholder in used(task.eventf):
             if placeholder not in KNOWN:
                 found.append(f"unknown placeholder {{{placeholder}}} in eventf: {task.eventf}")
+    found += task.params_errors
     return found
 
 
@@ -215,6 +301,48 @@ def _texts(value: object) -> tuple[str, ...]:
     if not isinstance(value, (list, tuple)):
         return ()
     return tuple(str(item).strip() for item in value if str(item).strip())
+
+
+def _param(name: str, value: object) -> Param | None:
+    """KEYWORD = "default", ["values"] or { default = "...", values = [...] }."""
+    if isinstance(value, str):
+        return Param(name, value.strip())
+    if isinstance(value, list):
+        return Param(name, None, _texts(value))
+    if isinstance(value, dict) and not set(value) - {"default", "values"}:
+        default = value.get("default")
+        if default is None or isinstance(default, str):
+            return Param(name, None if default is None else default.strip(),
+                         _texts(value.get("values")))
+    return None
+
+
+def read_params(raw: object) -> tuple[Groups, tuple[str, ...]]:
+    """Read parameter groups; mistakes are returned for problems()."""
+    if raw is None:
+        return {}, ()
+    if not isinstance(raw, dict):
+        return {}, ("params must be a table: [params.crtpgm]",)
+    groups: Groups = {}
+    errors: list[str] = []
+    for group, entries in raw.items():
+        key = str(group).strip().lower()
+        if not key.isidentifier() or key in KNOWN:
+            errors.append(f"params: '{group}' cannot be a group name")
+            continue
+        if not isinstance(entries, dict):
+            errors.append(f"params.{group} must be a table: [params.{group}]")
+            continue
+        found = groups.setdefault(key, {})
+        for name, value in entries.items():
+            keyword = str(name).strip().upper()
+            param = _param(keyword, value) if keyword.isalnum() else None
+            if param is None:
+                errors.append(f"params.{group}.{name}: write \"default\", [\"VALUE\", ...] "
+                              "or { default = \"...\", values = [...] }")
+            else:
+                found[keyword] = param
+    return groups, tuple(errors)
 
 
 def read(raw: object) -> dict[str, Task]:
@@ -232,6 +360,9 @@ def read(raw: object) -> dict[str, Task]:
         key = str(name).strip()
         if not key:
             continue
+        groups, errors = read_params(values.get("params"))
+        if "ask" in values:
+            errors += ("'ask' is no longer supported: use params ('ibmicli tasks --guide')",)
         tasks[key] = Task(
             name=key,
             label=str(values.get("label", "") or "").strip(),
@@ -241,5 +372,7 @@ def read(raw: object) -> dict[str, Task]:
             env=bool(values.get("env", True)),
             steps=_texts(values.get("steps")),
             eventf=str(values.get("eventf", "") or "").strip(),
+            params=tuple((group, tuple(params.values())) for group, params in groups.items()),
+            params_errors=errors,
         )
     return tasks

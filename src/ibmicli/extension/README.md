@@ -43,6 +43,10 @@ F6 lists tasks for the open file's extension. Define global tasks in
 `ibmicli tasks --guide` explains steps and placeholders. Task edits apply
 immediately, without reinstalling the extension.
 
+A task with CL parameters first opens a window with one field each: Enter
+runs, Esc cancels, an empty field leaves the parameter out. The commands are
+shown below and change as you type.
+
 The last selected task or read-only file action appears first. Debug actions
 and project-wide deploy/build are also available. Bulk deploy/build stays at
 the end and requires confirmation of its plan.

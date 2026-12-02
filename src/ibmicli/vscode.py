@@ -11,6 +11,7 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,6 +29,9 @@ IDENTIFIER = f"{PUBLISHER}.{NAME}"
 # Task menu command whose shortcut comes
 # from global config.toml.
 TASK_COMMAND = "ibmicli.runTask"
+# The same with another connection, once: ctrl + the task shortcut
+# (shift+f6 is rename in the IntelliJ keymap).
+CONN_COMMAND = "ibmicli.runTaskConn"
 
 # Known code executable locations for installations
 # where the command has not been added to PATH.
@@ -186,13 +190,33 @@ def _package_json(tasks_key: str) -> str:
         raise VSCodeError(
             f"{SOURCE / 'package.json'}: missing keybinding for {TASK_COMMAND}"
         )
-    for binding in found:
-        binding["key"] = tasks_key
+    conn = conn_key(tasks_key)
+    for binding in bindings:
+        if binding.get("command") == TASK_COMMAND:
+            binding["key"] = tasks_key
+        elif binding.get("command") == CONN_COMMAND and conn:
+            binding["key"] = conn
+        else:
+            continue
         # Use the configured shortcut consistently on all platforms.
         binding.pop("mac", None)
         binding.pop("linux", None)
         binding.pop("win", None)
+    if not conn:
+        # A task shortcut with ctrl has no ctrl variant: the F6 item stays.
+        bindings[:] = [b for b in bindings if b.get("command") != CONN_COMMAND]
     return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+
+
+def conn_key(tasks_key: str) -> str | None:
+    """Shortcut for a task on another connection: ctrl + the task shortcut.
+
+    None when the task shortcut already has ctrl (or is a chord).
+    """
+    key = tasks_key.strip().lower()
+    if " " in key or "ctrl" in key.split("+"):
+        return None
+    return f"ctrl+{key}"
 
 
 def _manifest() -> str:
@@ -312,11 +336,20 @@ def conflicts(tasks_key: str) -> list[tuple[str, str]]:
         except (OSError, json.JSONDecodeError):
             continue
         for binding in data.get("contributes", {}).get("keybindings", []) or []:
-            keys = {str(binding.get(k, "")).strip().lower() for k in ("key", "mac")}
+            keys = {_platform_key(binding)}
             command = str(binding.get("command", "?"))
             if wanted in keys and command not in disabled:
                 found.append((folder.name, command))
     return found
+
+
+def _platform_key(binding: dict) -> str:
+    """The key a binding uses on this system: 'mac', 'linux' or 'win' when
+    present, otherwise 'key' (the IntelliJ keymap puts code action on
+    ctrl+f6 but on cmd+f6 for macOS)."""
+    own = {"darwin": "mac", "linux": "linux", "win32": "win"}.get(sys.platform)
+    value = binding.get(own) if own else None
+    return str(value if value else binding.get("key", "")).strip().lower()
 
 
 def _report_conflicts(tasks_key: str) -> None:
@@ -348,6 +381,10 @@ def install(tasks_key: str, extra: bool = False, only_ours: bool = False) -> int
     output.ok(f"{IDENTIFIER} {__version__}  (ibmicli extension)")
     output.info(f"        task menu: {tasks_key.upper()} on the open source")
     _report_conflicts(tasks_key)
+    conn = conn_key(tasks_key)
+    if conn:
+        output.info(f"        a task on another connection: {conn.upper()}")
+        _report_conflicts(conn)
 
     if only_ours:
         return 0

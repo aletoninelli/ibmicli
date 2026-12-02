@@ -24,7 +24,7 @@ from typing import Any, Callable, TextIO
 
 from .. import config as cfgmod
 from .. import odbc, output, project as prj, sqlsource
-from ..config import Config
+from ..config import Config, Env
 from ..naming import check_object
 
 EXIT_WORDS = {"exit", "quit", "q", "\\q"}
@@ -75,6 +75,7 @@ def run(
     target.tx = tx
     target.interactive = sql is None and source is None
     libs, origin = _libraries(cfg, project, libraries, source)
+    cfg = cfg.for_env(_env(cfg, project, source))
 
     # -from uses source syntax for the requested -line statement
     # or supplied text, including RPG exec sql and // comments.
@@ -260,7 +261,7 @@ def _libraries(
         return [check_object(name, "library") for name in names], "-lib"
     start = source if source is not None else Path.cwd()
     app = project.app_of(start) if project is not None else None
-    env = cfg.named_env(app.env) if app is not None and app.env else cfg.env()
+    env = _env(cfg, project, source)
     names = [name for name in (env.search if env is not None else ()) if name != "QTEMP"]
     objlib = prj.object_library(app, env)
     if objlib and objlib not in names:
@@ -268,6 +269,16 @@ def _libraries(
     if not names:
         return [], ""
     return names, f"env {env.name}" if env is not None else f"app {app.name}"
+
+
+def _env(cfg: Config, project: prj.Project | None, source: Path | None) -> Env | None:
+    """With -proj, the source or current folder app's environment; else the active one.
+
+    It also chooses the connection, even with -lib.
+    """
+    start = source if source is not None else Path.cwd()
+    app = project.app_of(start) if project is not None else None
+    return cfg.named_env(app.env) if app is not None and app.env else cfg.env()
 
 
 def _from_source(
@@ -508,7 +519,8 @@ def _prompt(
     """
     where = f"; libraries {' '.join(libs)} ({origin})" if libs else ""
     mode = "READ/WRITE" if target.write else "read-only"
-    output.info(f"SQL on {cfg.host} as {cfg.user}, {mode}{where}")
+    system = cfg.conn_label if len(cfg.conns) > 1 else cfg.host
+    output.info(f"SQL on {system} as {cfg.user}, {mode}{where}")
     if target.path:
         output.info(f"Results in {target.path} ({target.fmt}), overwritten after each successful query.")
     if target.tx:

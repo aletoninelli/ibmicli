@@ -14,7 +14,6 @@ from .debug import DEBUG_PORT, SEP_DAEMON_PORT
 def run(cfg: Config, short: bool = False) -> int:
     _connection(cfg)
     _transfer(cfg)
-    _debug(cfg)
     if not short:
         _srctype(cfg)
         _pull_ext(cfg)
@@ -35,28 +34,35 @@ def _heading(text: str, extra: str = "") -> None:
 
 def _connection(cfg: Config) -> None:
     print(f"file:      {cfg.path}")
-    print(f"host:      {cfg.host}")
-    print(f"user:    {cfg.user}")
-    # Never display the password, only whether it is set.
-    print(f"password:  {'set' if cfg.password else 'MISSING'}")
+    _heading(f"CONNECTIONS ({len(cfg.conns)})", f"active: {cfg.active_conn or 'none'}")
+    if not cfg.conns:
+        print("none; create one with: ibmicli set-conn NAME")
+        return
+    for name in sorted(cfg.conns):
+        conn = cfg.conns[name]
+        mark = "   (active)" if name == cfg.active_conn else ""
+        users = sorted(env.name for env in cfg.envs.values() if env.conn == name)
+        print(f"{name}{mark}")
+        print(f"  host        {conn.host or 'MISSING'}")
+        print(f"  user        {conn.user or 'MISSING'}")
+        # Never display the password, only whether it is set.
+        print(f"  password    {'set' if conn.password else 'MISSING'}")
+        print(f"  ccsid       {conn.ccsid or '-  (from the IBM i user profile)'}")
+        if conn.debug_host:
+            print(f"  debug_host  {conn.debug_host}  (Debug Service on port {DEBUG_PORT}, "
+                  f"SEP {SEP_DAEMON_PORT})")
+        else:
+            print("  debug_host  -  (missing: 'ibmicli debug --help')")
+        print(f"  debug_batch {conn.debug_batch or '-'}")
+        if users:
+            print(f"  used by     {', '.join(users)}")
 
 
 def _transfer(cfg: Config) -> None:
     _heading("TRANSFER")
-    print(f"ccsid:       {cfg.ccsid or '-  (from the IBM i user profile)'}")
     print(f"set_srctype: {'yes' if cfg.set_srctype else 'no'}")
     print(f"encoding:    {cfg.local_charset} (local)  <->  {cfg.remote_charset} (server)")
     print("             the FTP server converts ISO-8859-1 <-> EBCDIC")
-
-
-def _debug(cfg: Config) -> None:
-    _heading("VS CODE DEBUG")
-    if cfg.debug_host:
-        print(f"debug_host:  {cfg.debug_host}  (Debug Service on port {DEBUG_PORT}, "
-              f"SEP {SEP_DAEMON_PORT})")
-    else:
-        print("debug_host:  -  (missing: 'ibmicli debug --help')")
-    print(f"debug_batch: {cfg.debug_batch or '-'}")
 
 
 def _srctype(cfg: Config) -> None:
@@ -104,6 +110,7 @@ def _environments(cfg: Config, short: bool) -> None:
         env = cfg.envs[name]
         print()
         print(f"{name}{'   (active)' if active and name == active.name else ''}")
+        print(f"  conn    {env.conn or '-   (the active connection)'}")
         for command in env.commands:
             print(f"  setup   {command}{'' if env.setup else '   (from curlib and libl)'}")
         print(f"  curlib  {env.curlib or '-'}")
@@ -130,7 +137,8 @@ def _task(cfg: Config, short: bool) -> None:
             print(f"  eventf: {task.eventf}")
         for index, step in enumerate(task.steps, start=1):
             print(f"  {index}. {_step(step)}")
-        for trouble in tasks_mod.problems(task):
+        complete = tasks_mod.with_catalog(task, cfg.params, cfg.params_errors)
+        for trouble in tasks_mod.problems(complete):
             print(f"  WARNING: {trouble}")
 
 

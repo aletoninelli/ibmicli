@@ -62,6 +62,8 @@ def run_diff(
 ) -> int:
     """Return 0 for all equal, 1 for any difference or read failure."""
     pairs = [pair(cfg, project, path, library, srcfile) for path in files]
+    # Before -n too: a dry run must show that the files are on two systems.
+    cfg = prj.config_for(cfg, project, files)
 
     if dry_run:
         for item in pairs:
@@ -185,13 +187,21 @@ def run_status(
         )
 
     counts = Counts()
-    session = None if dry_run else sessions.acquire(cfg)
+    # Apps whose environments name different connections are compared
+    # each on its own system: one session per connection.
+    opened: dict[str, Session] = {}
     try:
         for folder, target in folders:
-            _status_folder(cfg, session, folder, target, counts, remote_too, verbose)
+            here = cfg.for_env(target.env)
+            session = None
+            if not dry_run:
+                if here.selected not in opened:
+                    opened[here.selected] = sessions.acquire(here)
+                session = opened[here.selected]
+            _status_folder(here, session, folder, target, counts, remote_too, verbose)
     finally:
         output.progress_end()
-        if session is not None:
+        for session in opened.values():
             sessions.release(session)
 
     if dry_run:

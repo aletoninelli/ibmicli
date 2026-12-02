@@ -49,6 +49,7 @@ def list_envs(cfg: Config) -> int:
 
 
 def show(env: Env) -> None:
+    typer.echo(f"  conn    {env.conn or '-   (the active connection)'}")
     if env.setup:
         for command in env.setup:
             typer.echo(f"  setup   {command}")
@@ -96,6 +97,7 @@ def set_env(cfg: Config, name: str | None = None, test: bool = True) -> int:
     except InvalidName as exc:
         output.error(str(exc))
         return 2
+    env.conn = _ask_conn(cfg, existing)
 
     if test:
         read = _read(cfg, env)
@@ -115,6 +117,28 @@ def set_env(cfg: Config, name: str | None = None, test: bool = True) -> int:
     output.ok(f"environment '{name}' saved to {cfg.path}")
     show(env)
     return 0
+
+
+def _ask_conn(cfg: Config, existing: Env | None) -> str:
+    """Connection of the environment; empty uses the active one.
+
+    Asked only when there is a choice: with one connection the answer
+    would always be the same.
+    """
+    old = existing.conn if existing else ""
+    if len(cfg.conns) < 2 and not old:
+        return ""
+    typer.echo(f"Connections: {', '.join(sorted(cfg.conns))}")
+    while True:
+        answer = typer.prompt(
+            "Connection of this environment ('-' = the active one)", default=old or "-",
+        ).strip()
+        if answer in ("", "-"):
+            return ""
+        if answer in cfg.conns:
+            return answer
+        output.error(f"connection '{answer}' does not exist; available: "
+                     f"{', '.join(sorted(cfg.conns))}")
 
 
 def _ask_setup(name: str, existing: Env | None) -> Env:
@@ -157,10 +181,11 @@ def _read(cfg: Config, env: Env) -> Env | None:
     if not commands:
         output.message(f"environment '{env.name}' has no setup to test")
         return env
+    cfg = cfg.for_env(env)
     output.info(f"testing environment '{env.name}' on {cfg.host}")
     shared = not sessions.is_pinned()
     if shared:
-        sessions.pin(cfg)
+        sessions.pin()
     try:
         with Runner(cfg) as runner:
             for command in commands:
@@ -195,7 +220,7 @@ def _read(cfg: Config, env: Env) -> Env | None:
     output.ok(f"environment '{env.name}': current library {curlib or '-'}, "
               f"{len(libl)} user libraries")
     if env.setup:
-        return Env(name=env.name, setup=env.setup, curlib=curlib, libl=libl)
+        return Env(name=env.name, setup=env.setup, curlib=curlib, libl=libl, conn=env.conn)
     return env
 
 

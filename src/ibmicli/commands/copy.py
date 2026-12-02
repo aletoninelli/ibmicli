@@ -8,7 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from .. import copybook, output, vscode
+from .. import copybook, output, project as prj, vscode
 from ..config import Config
 from ..copybook import CopyError, Resolved, Spec
 from ..naming import InvalidName
@@ -28,6 +28,9 @@ def run(
     project: Project | None = None,
 ) -> int:
     """Return 0 if all copies resolve, 1 for missing or failed copies."""
+    if pull:
+        # Missing copies come from the system of the source's app.
+        cfg = prj.config_for(cfg, project, [origin])
     # Only JSON belongs on stdout in JSON mode;
     # redirect output from pull to stderr.
     with contextlib.redirect_stdout(sys.stderr) if as_json else contextlib.nullcontext():

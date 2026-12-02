@@ -6,8 +6,9 @@ import json
 from pathlib import Path
 
 from .. import output, project as prj, tasks as tasks_mod
-from ..config import Config
+from ..config import Config, ConfigError
 from ..tasks import Task
+from . import run as run_cmd
 
 
 # The task guide lives with the CLI so it stays current
@@ -19,6 +20,7 @@ ext   = ["sqlrpgle"]              # [] accepts every extension
 env   = true                      # set up before the first CL
 steps = [ ... ]                   # executed in order
 eventf = "QTEMP/{member}"         # optional: where compiler errors are read
+params = { ... }                  # optional: CL parameters, see below
 
 Steps stop at the first failure. Their prefixes select five kinds:
 
@@ -81,6 +83,43 @@ A task that compiles anywhere else writes eventf:
 Like ext and env, eventf belongs to the task you run: an included task's
 eventf is not used. When nothing new is found, a failed job: step says
 where it looked.
+
+CL parameters: a group holds the parameters of a command. In a step its
+placeholder becomes all those that have a value, as KEYWORD(value); an empty
+one is not written, so the IBM default applies. [params.GROUP] in config.toml
+is shared by every task, project ones included; [tasks.NAME.params.GROUP]
+holds what is different in that task.
+
+  [params.crtpgm]
+  ACTGRP = ["{member}", "*CALLER", "*NEW"]              # values proposed
+  USRPRF = ["*USER", "*OWNER"]
+  DETAIL = "*BASIC"                                     # default value
+  REPLACE = { default = "*YES", values = ["*YES", "*NO"] }
+
+  [tasks."buildcl"]
+  steps = [
+    "CRTPGM PGM({objlib}/{member}) MODULE({objlib}/{member}) {crtpgm}",
+  ]
+
+  [tasks."buildcl".params.crtpgm]
+  ACTGRP = "{member}"
+
+In VS Code, choosing a task with parameters opens a window with one field
+each, holding the values of this run, and shows the commands as they change:
+Enter runs, Esc cancels. Only what is changed there differs from a run
+without the window. From the command line
+(and in deploy-build-changed) there is no window: the defaults apply, or
+-var GROUP.KEYWORD=VALUE. Each one is a separate argument, its value can have
+spaces, and an empty value leaves the parameter out.
+
+  ibmicli run buildcl -src HELLO.clle -proj ibmiproj.toml -var crtpgm.ACTGRP=*NEW "crtpgm.USRPRF=*OWNER"
+
+CRTPGM and CRTSRVPGM with REPLACE(*YES) ignore USRPRF and AUT when the object
+exists and keep its old ones: a changed USRPRF counts for new objects only.
+
+Values can use the built-in placeholders listed below. A task that includes
+another (task:) has its parameters, and its own defaults win. Parameters work
+only in CL steps. To add one, write its line in [params.GROUP].
 
 Only tasks that use source placeholders require -src. Environment values
 or env = true with CL require an environment. Standalone tasks can run as
@@ -176,10 +215,9 @@ def run(
         found = [task for task in available.values() if ext is None or task.accepts(ext)]
 
     if as_json:
-        known = set(available)
         print(
             json.dumps(
-                {"tasks": [_as_dict(task, known) for task in found]}, ensure_ascii=False
+                {"tasks": [_as_dict(task, available) for task in found]}, ensure_ascii=False
             )
         )
         return 0
@@ -217,13 +255,20 @@ def _guide(cfg: Config) -> int:
     return 0
 
 
-def _as_dict(task: Task, known: set[str]) -> dict[str, object]:
+def _as_dict(task: Task, available: dict[str, Task]) -> dict[str, object]:
+    # Whether VS Code opens the parameter window before running.
+    try:
+        run_cmd._flatten(available, task)
+        params = bool(run_cmd.task_params(available, task))
+    except ConfigError:
+        params = False  # a broken inclusion is already in problems
     return {
         "name": task.name,
         "label": task.title,
         "ext": list(task.ext),
         "steps": list(task.steps),
-        "problems": tasks_mod.problems(task, known=known),
+        "params": params,
+        "problems": tasks_mod.problems(task, known=set(available)),
     }
 
 
@@ -249,6 +294,9 @@ def _show(task: Task, available: dict[str, Task], where: dict[str, Path]) -> Non
     print(f"  environment:   {'yes' if task.env else 'no'}")
     if task.eventf:
         print(f"  eventf:        {task.eventf}")
+    for group, params in run_cmd.task_params(available, task).items():
+        print(f"  {group + ':':<14} " + " ".join(
+            f"{p.name}({p.default})" if p.default else p.name for p in params.values()))
     print("  steps:")
     for step in task.steps:
         print(f"    {step}")
