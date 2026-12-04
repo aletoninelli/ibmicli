@@ -20,6 +20,12 @@ and is updated with `ibmicli vscode install`.
   Tasks must write `{objlib}/{objname}` where they create objects, with
   `SRCMBR({member})` for the source. The event file is read from
   `{objlib}/{objname}`.
+- **The window starts from the program already there.** For `crtpgm` and
+  `crtsrvpgm`, the `ACTGRP`, `USRPRF`, `ALWUPD`, `ALWLIBUPD`, `STGMDL`,
+  `ARGOPT` and `ALWRINZ` of the existing program fill the fields where the
+  run would use another value, so rebuilding it keeps them (no more changing
+  `ACTGRP` by hand each time). `ibmicli run TASK -src FILE --current` gives
+  them as JSON. Run `ibmicli vscode install` for the window.
 
 ### Removed
 
