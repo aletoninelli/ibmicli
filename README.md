@@ -799,6 +799,16 @@ ACTGRP = "{member}"              # default only
   the fields, the commands of the task change as you type. When the steps
   use `{objlib}` or `{objname}`, a DESTINATION group on top changes the
   object library and name for this run only (empty: the default one).
+- **The object already there** fills the window too, so rebuilding it does
+  not lose what it had: for the groups `crtpgm` and `crtsrvpgm`, the
+  `ACTGRP`, `USRPRF`, `ALWUPD`, `ALWLIBUPD`, `STGMDL`, `ARGOPT` and `ALWRINZ`
+  of the program in the destination go in the fields where the run would
+  give another value (the task's, or the IBM default when empty). They show
+  as changes, in bold, and the header says which object was read; fields
+  already touched stay as they are. Module options (`DBGVIEW`, `COMMIT`...)
+  are not read: the program keeps only part of them, and `SET OPTION` in the
+  source wins anyway. `ibmicli run TASK -src FILE --current` gives the same
+  values as JSON.
 - **From the command line**, and in `deploy-build-changed`, there is no
   window: the defaults apply, or `-var GROUP.KEYWORD=VALUE`
   (`-var crtpgm.ACTGRP=*NEW "crtpgm.USRPRF=*OWNER"`). An empty value leaves

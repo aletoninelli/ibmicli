@@ -579,11 +579,21 @@ async function askParams(task, document) {
       result = message.values || null;
       panel.dispose();
     });
+    let open = true;
     panel.onDidDispose(() => {
+      open = false;
       if (paramsPanel === panel) paramsPanel = null;
       resolve(result);
     });
     panel.webview.html = paramsHtml(task, path.basename(document.uri.fsPath), found);
+    /* The object already there: its values go in the fields the run would
+     * change (ACTGRP...), after the window opens, as it needs the IBM i. */
+    if (found.target && found.target.length) {
+      cli(['run', task.name, '-src', document.uri.fsPath, '--current', ...projectArgs(document)],
+        workspaceOf(document))
+        .then((current) => { if (open) panel.webview.postMessage({ current: current }); })
+        .catch((error) => { if (open) panel.webview.postMessage({ current: { error: error.message } }); });
+    }
   });
 }
 
@@ -595,7 +605,11 @@ async function askParams(task, document) {
 function paramsHtml(task, file, found) {
   const groups = found.groups;
   /* '<' cannot appear in the script: it could close its tag. */
-  const data = JSON.stringify({ steps: found.steps, values: found.values }).replace(/</g, '\\u003c');
+  /* The object the window reads the current values of. */
+  const objectName = (found.target || []).length === 2
+    ? found.target.map((item) => item.default).join('/') : '';
+  const data = JSON.stringify({ steps: found.steps, values: found.values, target: objectName })
+    .replace(/</g, '\\u003c');
   const nonce = crypto.randomBytes(16).toString('base64');
   /* Where the objects go: the environment's library and the member's name,
    * changed only for this run. Empty means the default. */
@@ -627,6 +641,7 @@ function paramsHtml(task, file, found) {
   header { position: sticky; top: 0; z-index: 1; display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
            padding: 12px 0; background: var(--vscode-editor-background); }
   header strong { margin-right: auto; }
+  #current { color: var(--vscode-descriptionForeground); }
   input { font-family: var(--vscode-editor-font-family); font-size: var(--vscode-editor-font-size);
           color: var(--vscode-input-foreground); background: var(--vscode-input-background);
           border: 1px solid var(--vscode-input-border, transparent); padding: 4px 6px; min-width: 0; }
@@ -656,6 +671,7 @@ function paramsHtml(task, file, found) {
 </style></head>
 <body><form><header><strong>${escapeHtml(task.name)} ${escapeHtml(file)}</strong>
 <input id="filter" placeholder="filter parameters" autocomplete="off" spellcheck="false">
+<span id="current"></span>
 <button type="submit">Run (Enter)</button><button type="button" class="other" id="cancel">Cancel (Esc)</button>
 </header>${targetSection}${sections.join('')}</form><footer id="preview"></footer><ul id="list" hidden></ul>
 <script nonce="${nonce}">
@@ -715,6 +731,24 @@ function paramsHtml(task, file, found) {
     const values = {};
     fields.filter(changed).forEach((field) => { values[field.name] = current(field); });
     api.postMessage({ values: values });
+  });
+  /* Values of the object already there, only in the fields not yet touched:
+   * they count as changes, so they are shown in bold and sent with Run. */
+  const note = document.getElementById('current');
+  if (data.target) note.textContent = 'reading ' + data.target + '...';
+  window.addEventListener('message', (event) => {
+    const current = event.data.current;
+    if (!current) return;
+    if (current.error) { note.textContent = 'cannot read ' + data.target; note.title = current.error; return; }
+    if (!current.found) { note.textContent = current.object ? current.object + ' not found' : ''; return; }
+    const names = Object.keys(current.values);
+    names.forEach((name) => {
+      const field = fields.find((item) => item.name === name);
+      if (field && field.value === field.defaultValue) field.value = current.values[name];
+    });
+    note.textContent = current.object + ' ' + current.type +
+      (names.length ? ': ' + names.map((name) => name.split('.')[1]).join(', ') : ': same values');
+    form.dispatchEvent(new Event('input'));
   });
   const cancel = () => api.postMessage({});
   document.getElementById('cancel').addEventListener('click', cancel);

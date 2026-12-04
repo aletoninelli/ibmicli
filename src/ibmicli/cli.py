@@ -983,6 +983,11 @@ def run_task(
         bool, typer.Option("--params", help="Return only the task's CL parameters as JSON "
                                             "without executing (VS Code)."),
     ] = False,
+    show_current: Annotated[
+        bool, typer.Option("--current", help="Return as JSON the CL parameters of the "
+                                             "existing object that the run would change, "
+                                             "without executing (VS Code)."),
+    ] = False,
     proj: ProjOpt = None,
 ) -> None:
     """Run configured task steps in order, stopping at the first failure.
@@ -1003,7 +1008,8 @@ def run_task(
     raise typer.Exit(
         run_cmd.run(_config(), name, _source(source, old_member), dry_run=dry_run,
                     verbose=verbose, app=app, given=_given(var, pairs),
-                    project=prj.load(proj), show_params=show_params)
+                    project=prj.load(proj), show_params=show_params,
+                    show_current=show_current)
     )
 
 

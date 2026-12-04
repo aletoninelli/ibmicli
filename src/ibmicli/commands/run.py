@@ -21,7 +21,7 @@ from string import Formatter
 from typing import Any
 
 from .. import config as cfgmod
-from .. import output, project as prj, session as sessions, tasks as tasks_mod
+from .. import existing, output, project as prj, session as sessions, tasks as tasks_mod
 from ..cl import Runner
 from ..config import Config, ConfigError, Env
 from ..naming import InvalidName, check_object, split_file
@@ -42,13 +42,16 @@ def run(
     given: dict[str, str] | None = None,
     project: prj.Project | None = None,
     show_params: bool = False,
+    show_current: bool = False,
 ) -> int:
     """Run a named task, optionally on a local source.
 
     Project tasks override global ones. Explicit given values override app
     and folder values; env=NAME also selects setup and current library.
     show_params prints the parameters as JSON, with the values a run would
-    use, and runs nothing (VS Code). Return 0 on success.
+    use, and runs nothing (VS Code). show_current prints the values of the
+    object already there that the run would change (VS Code). Return 0 on
+    success.
     """
     # Without a source, the current folder identifies the project app.
     # This lets standalone tasks in MYAPP/MYAPP_SRC/QRPGLESRC
@@ -107,6 +110,13 @@ def run(
     member = values["member"]
     if show_params:
         print(json.dumps(_params_dict(raw, groups, values), ensure_ascii=False))
+        return 0
+    if show_current:
+        try:
+            print(json.dumps(_current(cfg, raw, groups, values), ensure_ascii=False))
+        except sessions.SessionError as exc:
+            output.error(str(exc))
+            return 1
         return 0
     _refuse_missing(task, raw, holders, values, env, project, here_app, start)
     params = _param_values(texts, values)
@@ -385,6 +395,36 @@ def _params_dict(
         # For the placeholders inside parameter values.
         "values": {name: values[name] for name in tasks_mod.KNOWN if values.get(name)},
     }
+
+
+def _current(
+    cfg: Config, raw: list[str], groups: tasks_mod.Groups, values: dict[str, str]
+) -> dict[str, Any]:
+    """The object already in objlib/objname, and GROUP.KEYWORD -> its value
+    where the run would give another one. Only for the groups of the steps
+    that existing.GROUPS knows; without them nothing is read."""
+    names = list(dict.fromkeys(holder for step in raw for holder in tasks_mod.used(step)))
+    known = [group for group in names if group in groups and group in existing.GROUPS]
+    target = f"{values.get('objlib', '')}/{values.get('objname', '')}"
+    if not known or not all(values.get(name) for name in TARGET):
+        return {"object": "", "type": "", "found": False, "values": {}}
+    found: dict[str, str] = {}
+    session = sessions.acquire(cfg)
+    try:
+        for group in known:
+            kind, attributes = existing.GROUPS[group]
+            # Only the keywords of the catalog have a field in the window.
+            attributes = {k: a for k, a in attributes.items() if k in groups[group]}
+            row = existing.read(session, values["objlib"], values["objname"], kind,
+                                [column for column, _ in attributes.values()])
+            if row is None:
+                return {"object": target, "type": kind, "found": False, "values": {}}
+            wanted = {k: tasks_mod.filled(p.default or "", values) for k, p in groups[group].items()}
+            found.update({f"{group}.{k}": v
+                          for k, v in existing.differences(attributes, row, wanted).items()})
+    finally:
+        sessions.release(session)
+    return {"object": target, "type": kind, "found": True, "values": found}
 
 
 def _preview(
