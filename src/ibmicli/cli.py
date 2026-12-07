@@ -817,6 +817,10 @@ def query_db(
     tx: Annotated[
         bool, typer.Option("-t", "--tx", help="With --write: transaction; 'commit' in the prompt confirms, exit rolls back."),
     ] = False,
+    sysrpyl: Annotated[
+        bool, typer.Option("--sysrpyl", help="With --write: answer inquiry messages (e.g. CPA32B2 on DROP COLUMN) "
+                                            "from the system reply list, INQMSGRPY(*SYSRPYL) for each statement."),
+    ] = False,
     check: Annotated[
         bool, typer.Option("--check", help="Check the ODBC driver and connection, with installation guidence."),
     ] = False,
@@ -854,6 +858,8 @@ def query_db(
     The connection is read-only by default. --write enables changes with
     immediate commit. Add --tx for a transaction: commit or rollback in the
     prompt; exiting rolls back uncommitted work. Tables need journaling.
+    Add --sysrpyl when a statement sends an inquiry message (DROP COLUMN:
+    CPA32B2): the job answers it from the system reply list.
 
     -from extracts SQL from a source; -line selects its statement.
     RPG SELECT INTO is reduced to SELECT, cursors to their query, and host
@@ -873,7 +879,7 @@ def query_db(
         db_cmd.run(
             _config(), text, libraries=libraries, as_json=as_json,
             dry_run=dry_run, as_csv=as_csv, out=out, write=write, tx=tx,
-            source=source, line=line, stdin_text=stdin_text, variables=variables,
+            sysrpyl=sysrpyl, source=source, line=line, stdin_text=stdin_text, variables=variables,
             project=prj.load(proj),
         )
     )

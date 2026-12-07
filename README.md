@@ -1089,6 +1089,11 @@ ibmicli db --check
   `--write --tx` uses a transaction: only typing `commit` at the prompt
   confirms; exiting, closing the terminal or losing the connection rolls back.
   Tables need journaling for `--tx` (`SQL7008` otherwise).
+- **Inquiry messages**: some statements ask for confirmation, and through
+  ODBC the answer is "cancel" (`DROP COLUMN`: `CPA32B2`, "Operation
+  cancelled"). `--write --sysrpyl` lets the job answer from the system reply
+  list for each statement (`CHGJOB INQMSGRPY(*SYSRPYL)`, then the previous
+  value back). The message must be in the reply list (`WRKRPYLE`).
 - **Output**: a table by default, `--json` (one line per statement) or
   `--csv`. `--out FILE` writes the result to a file. There is no row limit:
   add `fetch first N rows only`.
@@ -1166,6 +1171,7 @@ download, its own configuration, the `sql>` history, and `db --out FILE`.
 | `driver ... is not installed` | Run `ibmicli db --check` and follow its instructions |
 | `db is read-only` | Add `--write` (and `--tx` for a transaction) |
 | `SQL7008` with `--tx` | Journal the table, or use `--write` without `--tx` |
+| `Operation cancelled` with `--write` (`DROP COLUMN`) | Add `--sysrpyl` |
 | Compiler errors without file and line | Add `OPTION(*EVENTF)` to the compile task |
 | `CPD0042` before RPG compilation | Remove the extra `OPTION` from `COMPILEOPT` |
 | Service entry point debug fails with a TLS error | Set `debug_host` to the host name, not the IP |

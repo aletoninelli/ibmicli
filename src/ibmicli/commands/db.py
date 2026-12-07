@@ -40,6 +40,7 @@ class Target:
     # Number of modifying statements waiting for commit or rollback.
     tx: bool = False
     pending: int = 0
+    sysrpyl: bool = False  # INQMSGRPY(*SYSRPYL) around each statement.
     interactive: bool = False  # Only the interactive SQL prompt can commit.
 
 
@@ -53,6 +54,7 @@ def run(
     out: str | None = None,
     write: bool = False,
     tx: bool = False,
+    sysrpyl: bool = False,
     source: Path | None = None,
     line: int | None = None,
     stdin_text: bool = False,
@@ -61,6 +63,9 @@ def run(
 ) -> int:
     if tx and not write:
         output.error("--tx requires --write: ibmicli db --write --tx")
+        return 2
+    if sysrpyl and not write:
+        output.error("--sysrpyl requires --write: ibmicli db --write --sysrpyl")
         return 2
     if as_json and as_csv:
         output.error("--json and --csv cannot be combined")
@@ -73,6 +78,7 @@ def run(
         return 2
     target.write = write
     target.tx = tx
+    target.sysrpyl = sysrpyl
     target.interactive = sql is None and source is None
     libs, origin = _libraries(cfg, project, libraries, source)
     cfg = cfg.for_env(_env(cfg, project, source))
@@ -127,6 +133,8 @@ def run(
 
     if dry_run:
         output.dry(f"connection: {odbc.describe(cfg, libs, write, tx)}")
+        if sysrpyl:
+            output.dry("each statement: CHGJOB INQMSGRPY(*SYSRPYL), then the previous value")
         for text in statements or []:
             output.dry(text)
             wanted = sqlsource.host_variables(text) if source is not None else []
@@ -334,7 +342,41 @@ def _clean(sql: str) -> str:
 # --- Execution -------------------------------------------------------------
 
 
+# The ODBC server job answers inquiry messages with INQMSGRPY(*RQD):
+# the driver replies with the default, so DROP COLUMN (CPA32B2) is cancelled.
+# With --sysrpyl the job answers from the system reply list for each statement,
+# then it gets its previous value back.
+_JOB_REPLY = (
+    "select inquiry_message_reply from table(qsys2.job_info("
+    "job_user_filter => regexp_substr(qsys2.job_name, '[^/]+', 1, 2))) x "
+    "where job_name = qsys2.job_name"
+)
+
+
+def _job_reply(conn: Any, value: str | None = None) -> str:
+    """Read the job INQMSGRPY or set it to value; return the previous one."""
+    cursor = conn.cursor()
+    try:
+        cursor.execute(_JOB_REPLY)
+        row = cursor.fetchone()
+        previous = str(row[0]).strip() if row and row[0] else "*RQD"
+        if value is not None and value != previous:
+            cursor.execute("call qsys2.qcmdexc(?)", f"CHGJOB INQMSGRPY({value})")
+        return previous
+    finally:
+        cursor.close()
+
+
 def _execute(conn: Any, sql: str, target: Target) -> int:
+    restore = None
+    if target.sysrpyl:
+        try:
+            restore = _job_reply(conn, "*SYSRPYL")
+        except Exception as exc:
+            output.fail(f"--sysrpyl: {odbc.message(exc)}")
+            return 1
+        if restore == "*SYSRPYL":
+            restore = None
     cursor = conn.cursor()
     try:
         try:
@@ -373,6 +415,11 @@ def _execute(conn: Any, sql: str, target: Target) -> int:
             return 1
     finally:
         cursor.close()
+        if restore is not None:
+            try:
+                _job_reply(conn, restore)
+            except Exception as exc:
+                output.note(f"--sysrpyl: INQMSGRPY({restore}) not restored: {odbc.message(exc)}")
 
     if target.path is None:
         _render(target.fmt, columns, rows, sys.stdout, sql)

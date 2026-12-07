@@ -26,6 +26,11 @@ and is updated with `ibmicli vscode install`.
   run would use another value, so rebuilding it keeps them (no more changing
   `ACTGRP` by hand each time). `ibmicli run TASK -src FILE --current` gives
   them as JSON. Run `ibmicli vscode install` for the window.
+- **`db --write --sysrpyl`** for statements that send an inquiry message,
+  such as `ALTER TABLE ... DROP COLUMN` (`CPA32B2`), which through ODBC
+  ended with "Operation cancelled". Each statement runs with
+  `INQMSGRPY(*SYSRPYL)`, so the system reply list answers, and the job gets
+  its previous value back afterwards.
 
 ### Removed
 
